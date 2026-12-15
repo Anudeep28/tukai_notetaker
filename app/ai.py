@@ -1,0 +1,283 @@
+"""AI layer: ElevenLabs STT -> DeepSeek classify -> local sentence-transformers embed."""
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+from .config import get_settings
+
+log = logging.getLogger(__name__)
+
+KINDS = ["thought", "idea", "task", "event", "decision", "question", "reference"]
+
+# --- lazy-loaded local embedding model (no API cost, fully private) ---
+_embedder = None
+_embed_lock = asyncio.Lock()
+
+
+def _load_embedder():
+    global _embedder
+    if _embedder is None:
+        from sentence_transformers import SentenceTransformer
+
+        s = get_settings()
+        log.info("loading embedding model %s", s.embedding_model)
+        _embedder = SentenceTransformer(s.embedding_model)
+        log.info("embedding model ready (dim=%d)", _embedder.get_sentence_embedding_dimension())
+    return _embedder
+
+
+async def embed(text: str) -> list[float] | None:
+    """256-dim embedding. all-MiniLM-L6-v2 is 384-dim; we truncate to 256
+    so the vector column matches the device's expected dimension, then
+    L2-renormalise so cosine similarity stays meaningful."""
+    if not text.strip():
+        return None
+    async with _embed_lock:
+        model = await asyncio.to_thread(_load_embedder)
+        vec = await asyncio.to_thread(
+            lambda: model.encode(text, normalize_embeddings=True).tolist()
+        )
+    s = get_settings()
+    v = vec[: s.embedding_dim]
+    norm = sum(x * x for x in v) ** 0.5 or 1.0
+    return [x / norm for x in v]
+
+
+# --- ElevenLabs speech-to-text ---
+async def transcribe(audio: bytes, filename: str = "note.wav") -> str:
+    s = get_settings()
+    if not s.elevenlabs_api_key:
+        raise RuntimeError("ELEVENLABS_API_KEY not configured")
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(
+            "https://api.elevenlabs.io/v1/speech-to-text",
+            headers={"xi-api-key": s.elevenlabs_api_key},
+            files={"file": (filename, audio, "audio/wav")},
+            data={"model_id": s.elevenlabs_stt_model},
+        )
+    if resp.status_code >= 300:
+        log.error("elevenlabs %s: %s", resp.status_code, resp.text[:400])
+        raise RuntimeError(f"ElevenLabs HTTP {resp.status_code}")
+    payload = resp.json()
+    return (payload.get("text") or "").strip()
+
+
+# --- DeepSeek classification ---
+CLASSIFY_SYSTEM = """You convert a spoken voice memo into structured JSON.
+
+Rules:
+- "kind" must be exactly one of: thought, idea, task, event, decision, question, reference
+- "title": specific, short, max 60 chars
+- "summary": 1-2 compact factual sentences
+- "importance": integer 0-3 (0 trivial, 3 critical)
+- "topics"/"people"/"projects": short lowercase keyword arrays, max 5 each, [] if none
+- "tasks": ONLY for real actionable items, max 8. Empty array if none.
+  Each task: title, dueUtc (ISO-8601 Zulu or "" if no date), type (todo|event|reminder),
+  datePrecision (none|day|time), originalTimeText (the phrase the user actually said,
+  e.g. "tomorrow at 5"), confidence (0-100)
+- Resolve relative dates against the supplied "Now" timestamp and the supplied timezone.
+- If a due date has a time, datePrecision="time". If only a day, "day".
+- Never invent dates that were not stated or clearly implied.
+
+Return ONLY the JSON object, no prose, no markdown fences."""
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.MULTILINE).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if not m:
+            raise
+        return json.loads(m.group(0))
+
+
+def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
+    kind = (mem.get("kind") or "thought").strip().lower()
+    if kind not in KINDS:
+        kind = "thought"
+
+    def slist(v, cap=8):
+        if not isinstance(v, list):
+            return []
+        out = [str(x).strip() for x in v if str(x).strip()]
+        return out[:cap]
+
+    mem["kind"] = kind
+    mem["title"] = (mem.get("title") or transcript[:60] or "Untitled").strip()[:200]
+    mem["summary"] = (mem.get("summary") or transcript).strip()[:2000]
+    try:
+        imp = int(mem.get("importance", 1))
+    except (TypeError, ValueError):
+        imp = 1
+    mem["importance"] = max(0, min(3, imp))
+    mem["language"] = (mem.get("language") or "en").strip()[:8] or "en"
+    for f in ("topics", "people", "projects", "decisions", "facts", "questions"):
+        mem[f] = slist(mem.get(f))
+
+    tasks = []
+    for t in mem.get("tasks") or []:
+        if not isinstance(t, dict) or not (t.get("title") or "").strip():
+            continue
+        ttype = (t.get("type") or "todo").strip().lower()
+        if ttype not in ("todo", "event", "reminder"):
+            ttype = "todo"
+        prec = (t.get("datePrecision") or "none").strip().lower()
+        if prec not in ("none", "day", "time"):
+            prec = "none"
+        due = (t.get("dueUtc") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", due):
+            due = ""
+            prec = "none"
+        try:
+            conf = int(t.get("confidence") or 0)
+        except (TypeError, ValueError):
+            conf = 0
+        tasks.append(
+            {
+                "title": t["title"].strip()[:300],
+                "dueUtc": due,
+                "type": ttype,
+                "datePrecision": prec,
+                "originalTimeText": (t.get("originalTimeText") or "").strip()[:100],
+                "confidence": max(0, min(100, conf)),
+            }
+        )
+    mem["tasks"] = tasks[:8]
+    mem["schemaVersion"] = 1
+    return mem
+
+
+async def classify(transcript: str, now_iso: str, tz: str) -> dict[str, Any]:
+    s = get_settings()
+    if not s.deepseek_api_key:
+        raise RuntimeError("DEEPSEEK_API_KEY not configured")
+
+    user = (
+        f"Now (UTC): {now_iso}\n"
+        f"User timezone: {tz}\n"
+        f"Voice memo transcript:\n{transcript}"
+    )
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(
+            f"{s.deepseek_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {s.deepseek_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": s.deepseek_model,
+                "messages": [
+                    {"role": "system", "content": CLASSIFY_SYSTEM},
+                    {"role": "user", "content": user},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_tokens": 2000,
+            },
+        )
+    if resp.status_code >= 300:
+        log.error("deepseek %s: %s", resp.status_code, resp.text[:400])
+        raise RuntimeError(f"DeepSeek HTTP {resp.status_code}")
+
+    content = resp.json()["choices"][0]["message"]["content"]
+    return _normalise(_extract_json(content), transcript)
+
+
+# --- Ask: answer the device's knowledge question from supplied memories ---
+ACTION_TYPES = ("none", "complete_task", "complete_today", "complete_all", "clarify")
+
+ACTION_RETURN_INSTRUCTION = (
+    "\n\nReturn ONLY one JSON object with exactly these keys: "
+    '{"answer": string, "action": "none|complete_task|complete_today|complete_all|clarify", '
+    '"taskIds": string[], "found": boolean, "sourceNoteIds": number[]}'
+)
+
+
+async def answer_action(instructions: str, prompt: str) -> dict[str, Any]:
+    s = get_settings()
+    if not s.deepseek_api_key:
+        raise RuntimeError("DEEPSEEK_API_KEY not configured")
+    system = (instructions or "").strip() + ACTION_RETURN_INSTRUCTION
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(
+            f"{s.deepseek_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {s.deepseek_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": s.deepseek_model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_tokens": 1200,
+            },
+        )
+    if resp.status_code >= 300:
+        log.error("deepseek %s: %s", resp.status_code, resp.text[:400])
+        raise RuntimeError(f"DeepSeek HTTP {resp.status_code}")
+    data = _extract_json(resp.json()["choices"][0]["message"]["content"])
+    action = str(data.get("action") or "none").strip().lower()
+    if action not in ACTION_TYPES:
+        action = "none"
+    task_ids: list[str] = []
+    raw_tasks = data.get("taskIds") if isinstance(data.get("taskIds"), list) else []
+    for x in raw_tasks[:20]:
+        if isinstance(x, (str, int)):
+            task_ids.append(str(x))
+    sources: list[int] = []
+    raw_src = data.get("sourceNoteIds") if isinstance(data.get("sourceNoteIds"), list) else []
+    for x in raw_src[:6]:
+        try:
+            sources.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return {
+        "answer": str(data.get("answer") or "").strip(),
+        "action": action,
+        "taskIds": task_ids,
+        "found": bool(data.get("found")),
+        "sourceNoteIds": sources,
+    }
+
+
+# --- TTS for spoken Ask answers (ElevenLabs, 24 kHz mono s16le PCM) ---
+async def speak(text: str, response_format: str = "pcm") -> bytes:
+    import struct
+
+    s = get_settings()
+    key = s.elevenlabs_api_key_tts or s.elevenlabs_api_key
+    if not key:
+        raise RuntimeError("ELEVENLABS_API_KEY_TTS not configured")
+    voice = s.elevenlabs_voice_id or "21m00Tcm4TlvDq8ikWAM"
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice}",
+            params={"output_format": "pcm_24000"},
+            headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/pcm"},
+            json={"text": text, "model_id": s.elevenlabs_tts_model},
+        )
+    if resp.status_code >= 300:
+        log.error("elevenlabs tts %s: %s", resp.status_code, resp.text[:300])
+        raise RuntimeError(f"ElevenLabs TTS HTTP {resp.status_code}")
+    pcm = resp.content
+    if (response_format or "pcm").lower() == "pcm":
+        return pcm
+    # The firmware's WAV fallback path wants a RIFF container.
+    header = (
+        b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+        + b"data" + struct.pack("<I", len(pcm))
+    )
+    return header + pcm

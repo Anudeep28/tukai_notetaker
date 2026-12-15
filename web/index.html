@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1120">
+<title>Notetaker</title>
+<link rel="manifest" href="/manifest.json">
+<style>
+  :root{
+    --bg:#0b1120; --panel:#141d2f; --panel2:#1b2434; --line:#243044;
+    --fg:#e6edf7; --muted:#8b9bb4; --accent:#3b82f6; --green:#22c55e;
+    --amber:#f59e0b; --purple:#a855f7; --red:#ef4444;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  body{padding-bottom:76px}
+  header{position:sticky;top:0;z-index:20;background:rgba(11,17,32,.92);
+    backdrop-filter:blur(12px);border-bottom:1px solid var(--line);
+    padding:12px 16px;display:flex;align-items:center;gap:10px}
+  header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:-.01em}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--green);
+    box-shadow:0 0 8px var(--green)}
+  main{padding:14px 14px 20px;max-width:720px;margin:0 auto}
+  .view{display:none}.view.active{display:block}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:14px;margin-bottom:10px}
+  .card h3{margin:0 0 6px;font-size:15px;font-weight:620;letter-spacing:-.01em}
+  .card p{margin:0;color:var(--muted);font-size:13.5px;line-height:1.5}
+  .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+  .badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:99px;
+    text-transform:uppercase;letter-spacing:.04em}
+  .b-thought{background:#1e3a5f;color:#93c5fd}
+  .b-idea{background:#3f1d38;color:#e9d5ff}
+  .b-task{background:#14532d;color:#86efac}
+  .b-event{background:#3a2f16;color:#fde68a}
+  .b-decision{background:#1e293b;color:#cbd5e1}
+  .b-question{background:#4c1d1d;color:#fca5a5}
+  .b-reference{background:#1c2b3a;color:#a5c9e8}
+  .time{font-size:11.5px;color:var(--muted);margin-left:auto}
+  .due{font-size:12px;color:var(--amber);font-weight:600;margin-top:8px;
+    display:flex;gap:6px;align-items:center}
+  .due.overdue{color:var(--red)}
+  .tag{font-size:11px;color:var(--muted);background:var(--panel2);
+    padding:2px 8px;border-radius:6px}
+  .empty{text-align:center;color:var(--muted);padding:60px 20px;font-size:14px}
+  .empty .big{font-size:38px;margin-bottom:12px;opacity:.5}
+  nav{position:fixed;bottom:0;left:0;right:0;z-index:30;display:flex;
+    background:rgba(20,29,47,.96);backdrop-filter:blur(14px);
+    border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+  nav button{flex:1;background:none;border:0;color:var(--muted);padding:11px 0 13px;
+    font-size:11px;font-weight:600;cursor:pointer;display:flex;flex-direction:column;
+    align-items:center;gap:4px;font-family:inherit}
+  nav button.on{color:var(--accent)}
+  nav svg{width:20px;height:20px;stroke-width:1.9}
+  .searchbar{display:flex;gap:8px;margin-bottom:14px}
+  input[type=search],input[type=text]{flex:1;background:var(--panel2);
+    border:1px solid var(--line);color:var(--fg);border-radius:11px;
+    padding:11px 13px;font-size:14.5px;font-family:inherit;outline:none}
+  input:focus{border-color:var(--accent)}
+  .btn{background:var(--accent);border:0;color:#fff;border-radius:11px;
+    padding:11px 17px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit}
+  .btn.ghost{background:var(--panel2);color:var(--fg)}
+  .btn:disabled{opacity:.5}
+  .recwrap{text-align:center;padding:22px 12px}
+  .recbtn{width:132px;height:132px;border-radius:50%;border:0;cursor:pointer;
+    background:linear-gradient(145deg,#1e3a5f,#12283f);color:var(--fg);
+    box-shadow:0 0 0 1px var(--line),0 10px 30px rgba(0,0,0,.4);
+    display:flex;align-items:center;justify-content:center;margin:0 auto 18px;
+    transition:transform .15s,background .2s}
+  .recbtn:active{transform:scale(.95)}
+  .recbtn.rec{background:linear-gradient(145deg,#7f1d1d,#4c1d1d);
+    animation:pulse 1.5s infinite}
+  @keyframes pulse{0%,100%{box-shadow:0 0 0 1px #7f1d1d,0 0 0 0 rgba(239,68,68,.5)}
+    50%{box-shadow:0 0 0 1px #7f1d1d,0 0 0 26px rgba(239,68,68,0)}}
+  .recbtn svg{width:46px;height:46px}
+  .status{font-size:13.5px;color:var(--muted);min-height:20px}
+  .status.err{color:var(--red)}.status.ok{color:var(--green)}
+  textarea{width:100%;background:var(--panel2);border:1px solid var(--line);
+    color:var(--fg);border-radius:11px;padding:11px 13px;font-family:inherit;
+    font-size:14.5px;resize:vertical;min-height:80px;outline:none}
+  .row{display:flex;gap:8px;margin-top:8px}
+  .sect{font-size:11.5px;text-transform:uppercase;letter-spacing:.07em;
+    color:var(--muted);font-weight:700;margin:18px 0 9px}
+  .chk{width:22px;height:22px;border-radius:7px;border:1.6px solid var(--line);
+    background:none;cursor:pointer;flex:0 0 auto;display:flex;
+    align-items:center;justify-content:center;color:transparent;font-size:13px}
+  .chk:hover{border-color:var(--green);color:var(--green)}
+  .taskrow{display:flex;gap:11px;align-items:flex-start}
+</style>
+</head>
+<body>
+
+<div id="gate" style="position:fixed;inset:0;z-index:999;background:#0d1117;
+     display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px">
+  <div style="font-size:38px">🔒</div>
+  <div style="color:#e6edf3;font-size:15px;font-weight:600">Notetaker is locked</div>
+  <input id="pw" type="password" placeholder="Password" autocomplete="current-password"
+         style="background:#161b22;border:1px solid #30363d;color:#e6edf3;
+                border-radius:11px;padding:11px 13px;font-size:15px;outline:none;width:230px">
+  <button id="pwbtn" style="background:#238636;border:0;color:#fff;font-weight:700;
+          border-radius:11px;padding:11px 22px;font-size:15px;cursor:pointer">Unlock</button>
+  <div id="pwerr" style="color:#f85149;font-size:13px;height:16px"></div>
+</div>
+
+<header>
+  <span class="dot"></span>
+  <h1>Notetaker</h1>
+</header>
+
+<main>
+  <!-- INBOX -->
+  <div class="view active" id="v-inbox">
+    <div class="searchbar">
+      <input type="search" id="q" placeholder="Search notes and ideas…">
+      <button class="btn ghost" id="qbtn">Go</button>
+    </div>
+    <div id="results"></div>
+    <div id="notes"><div class="empty"><div class="big">📝</div>Loading…</div></div>
+  </div>
+
+  <!-- REMINDERS -->
+  <div class="view" id="v-tasks">
+    <div id="tasks"><div class="empty"><div class="big">⏰</div>Loading…</div></div>
+  </div>
+
+  <!-- RECORD -->
+  <div class="view" id="v-rec">
+    <div class="recwrap">
+      <button class="recbtn" id="recbtn" aria-label="Record">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>
+        </svg>
+      </button>
+      <div class="status" id="recstatus">Tap to record a note</div>
+    </div>
+    <div class="card" style="margin-top:20px">
+      <h3>Quick text note</h3>
+      <p style="margin-bottom:10px">Skips audio — goes straight to classification.</p>
+      <textarea id="txt" placeholder="Call the dentist tomorrow at 5pm"></textarea>
+      <div class="row"><button class="btn" id="txtbtn">Save note</button></div>
+    </div>
+  </div>
+</main>
+
+<nav>
+  <button data-v="inbox" class="on">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+    </svg>Inbox</button>
+  <button data-v="tasks">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+    </svg>Reminders</button>
+  <button data-v="rec">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+    </svg>Record</button>
+</nav>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s??'').replace(/[&<>"']/g, c => (
+  {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ── auth: HMAC token from /api/login, kept in localStorage ──
+let TOKEN = localStorage.getItem('nt_token') || '';
+
+async function apiFetch(url, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, TOKEN ? {'Authorization': 'Bearer ' + TOKEN} : {});
+  const r = await fetch(url, opts);
+  if (r.status === 401) { lockGate(); throw new Error('unauthorized'); }
+  return r;
+}
+
+function lockGate(msg) {
+  TOKEN = ''; localStorage.removeItem('nt_token');
+  $('#gate').style.display = 'flex';
+  if (msg) $('#pwerr').textContent = msg;
+}
+
+async function tryLogin() {
+  const pw = $('#pw').value;
+  if (!pw) return;
+  $('#pwerr').textContent = '';
+  try {
+    const r = await fetch('/api/login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw}),
+    });
+    if (!r.ok) { $('#pwerr').textContent = 'Wrong password'; return; }
+    const {token} = await r.json();
+    TOKEN = token; localStorage.setItem('nt_token', token);
+    $('#pw').value = ''; $('#gate').style.display = 'none';
+    loadNotes();
+  } catch (e) { $('#pwerr').textContent = 'Network error'; }
+}
+$('#pwbtn').onclick = tryLogin;
+$('#pw').onkeydown = e => { if (e.key === 'Enter') tryLogin(); };
+
+// boot: hide gate only if we already hold a token (validated on first fetch)
+if (TOKEN) $('#gate').style.display = 'none';
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.remove('on'));
+  document.querySelectorAll('.view').forEach(x => x.classList.remove('active'));
+  b.classList.add('on');
+  $('#v-' + b.dataset.v).classList.add('active');
+  if (b.dataset.v === 'inbox') loadNotes();
+  if (b.dataset.v === 'tasks') loadTasks();
+});
+
+const fmt = iso => {
+  const d = new Date(iso);
+  return d.toLocaleDateString([], {day:'numeric', month:'short'}) + ' · ' +
+         d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+};
+
+function noteCard(n) {
+  const tags = [...(n.topics||[]), ...(n.projects||[])].slice(0,4)
+    .map(t => `<span class="tag">${esc(t)}</span>`).join('');
+  const tasks = (n.tasks||[]).filter(t => t.title).map(t => {
+    const past = t.due_utc && new Date(t.due_utc) < new Date();
+    const lbl = t.due_utc
+      ? new Date(t.due_utc).toLocaleString([], {day:'numeric', month:'short',
+          hour:'2-digit', minute:'2-digit'})
+      : (t.original_time || 'no date');
+    return `<div class="due ${past?'overdue':''}">${t.type==='reminder'?'⏰':
+      t.type==='event'?'📅':'✅'} ${esc(t.title)} — ${esc(lbl)}</div>`;
+  }).join('');
+  return `<div class="card">
+    <h3>${esc(n.title || 'Untitled')}</h3>
+    <p>${esc(n.summary || n.transcript || '')}</p>
+    ${tasks}
+    <div class="meta">
+      <span class="badge b-${esc(n.kind)}">${esc(n.kind)}</span>
+      ${tags}
+      <span class="time">${fmt(n.created_utc)}</span>
+    </div>
+  </div>`;
+}
+
+async function loadNotes() {
+  try {
+    const r = await apiFetch('/api/notes?limit=60');
+    const {notes} = await r.json();
+    $('#notes').innerHTML = notes.length
+      ? notes.map(noteCard).join('')
+      : `<div class="empty"><div class="big">📝</div>No notes yet.<br>Record one!</div>`;
+  } catch(e) {
+    $('#notes').innerHTML = `<div class="empty">Couldn't load notes.</div>`;
+  }
+}
+
+async function loadTasks() {
+  try {
+    const r = await apiFetch('/api/tasks?status=open');
+    const {tasks} = await r.json();
+    if (!tasks.length) {
+      $('#tasks').innerHTML = `<div class="empty">
+        <div class="big">✓</div>Nothing pending.</div>`;
+      return;
+    }
+    const now = new Date();
+    const today = tasks.filter(t => t.due_utc &&
+      new Date(t.due_utc).toDateString() === now.toDateString());
+    const overdue = tasks.filter(t => t.due_utc && new Date(t.due_utc) < now &&
+      new Date(t.due_utc).toDateString() !== now.toDateString());
+    const later = tasks.filter(t => !today.includes(t) && !overdue.includes(t));
+    const group = (title, arr) => arr.length ? `<div class="sect">${title}</div>` +
+      arr.map(t => `<div class="card"><div class="taskrow">
+        <button class="chk" data-done="${t.id}">✓</button>
+        <div style="flex:1">
+          <h3>${esc(t.title)}</h3>
+          ${t.note_summary ? `<p>${esc(t.note_summary)}</p>` : ''}
+          <div class="due ${new Date(t.due_utc) < now ? 'overdue':''}">
+            ${t.type==='reminder'?'⏰':t.type==='event'?'📅':'✅'}
+            ${t.due_utc ? new Date(t.due_utc).toLocaleString([],
+              {weekday:'short', day:'numeric', month:'short',
+               hour:'2-digit', minute:'2-digit'}) : 'no date'}
+          </div>
+        </div></div></div>`).join('') : '';
+    $('#tasks').innerHTML = group('Overdue', overdue) +
+      group('Today', today) + group('Later', later);
+    document.querySelectorAll('[data-done]').forEach(b => b.onclick = async () => {
+      b.closest('.card').style.opacity = .4;
+      await apiFetch(`/api/tasks/${b.dataset.done}/done`, {method:'POST'});
+      loadTasks();
+    });
+  } catch(e) {
+    $('#tasks').innerHTML = `<div class="empty">Couldn't load reminders.</div>`;
+  }
+}
+
+// search
+$('#qbtn').onclick = doSearch;
+$('#q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+async function doSearch() {
+  const q = $('#q').value.trim();
+  if (!q) { $('#results').innerHTML = ''; $('#notes').style.display = ''; return; }
+  $('#notes').style.display = 'none';
+  $('#results').innerHTML = `<div class="empty">Searching…</div>`;
+  const r = await apiFetch('/api/search?q=' + encodeURIComponent(q));
+  const {notes} = await r.json();
+  $('#results').innerHTML = notes.length
+    ? `<div class="sect">${notes.length} result${notes.length>1?'s':''}</div>` +
+      notes.map(noteCard).join('')
+    : `<div class="empty">No matches for “${esc(q)}”.</div>`;
+}
+
+// text note
+$('#txtbtn').onclick = async () => {
+  const text = $('#txt').value.trim();
+  if (!text) return;
+  $('#txtbtn').disabled = true; $('#txtbtn').textContent = 'Saving…';
+  try {
+    const r = await apiFetch('/api/notes/text', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text})
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'failed');
+    $('#txt').value = '';
+    $('#txtbtn').textContent = `Saved as ${d.memory.kind} ✓`;
+    setTimeout(() => { $('#txtbtn').textContent = 'Save note';
+      $('#txtbtn').disabled = false; }, 1800);
+  } catch(e) {
+    $('#txtbtn').textContent = 'Failed — retry';
+    $('#txtbtn').disabled = false;
+  }
+};
+
+// recording
+let mediaRec, chunks = [], recording = false;
+$('#recbtn').onclick = async () => {
+  if (!recording) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio:{
+        channelCount:1, echoCancellation:true, noiseSuppression:true}});
+      mediaRec = new MediaRecorder(stream, {mimeType: pickMime()});
+      chunks = [];
+      mediaRec.ondataavailable = e => e.data.size && chunks.push(e.data);
+      mediaRec.onstop = upload;
+      mediaRec.start(250);
+      recording = true;
+      $('#recbtn').classList.add('rec');
+      $('#recstatus').className = 'status';
+      $('#recstatus').textContent = 'Recording… tap to stop';
+    } catch(e) {
+      $('#recstatus').className = 'status err';
+      $('#recstatus').textContent = 'Microphone blocked: ' + e.message;
+    }
+  } else {
+    recording = false;
+    $('#recbtn').classList.remove('rec');
+    $('#recstatus').textContent = 'Uploading…';
+    mediaRec.stop();
+    mediaRec.stream.getTracks().forEach(t => t.stop());
+  }
+};
+function pickMime() {
+  for (const m of ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'])
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+async function upload() {
+  const blob = new Blob(chunks, {type: chunks[0]?.type || 'audio/webm'});
+  const fd = new FormData();
+  fd.append('file', blob, 'note.webm');
+  try {
+    const r = await apiFetch('/api/ingest', {method:'POST', body: fd});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'upload failed');
+    $('#recstatus').className = 'status ok';
+    $('#recstatus').textContent =
+      `${d.memory.kind}: ${d.memory.title}`;
+    loadNotes();
+  } catch(e) {
+    $('#recstatus').className = 'status err';
+    $('#recstatus').textContent = 'Failed: ' + e.message;
+  }
+}
+
+loadNotes();
+</script>
+</body>
+</html>

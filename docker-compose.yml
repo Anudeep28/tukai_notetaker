@@ -1,0 +1,19 @@
+services:
+  notetaker:
+    build: .
+    image: notetaker:local
+    container_name: notetaker
+    restart: unless-stopped
+    # host networking: the app reaches a Postgres bound to 127.0.0.1:5433
+    # (adjust DATABASE_URL in .env if your Postgres listens elsewhere)
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - notetaker_models:/models
+    # no published ports with host networking; uvicorn binds 0.0.0.0:8099
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  notetaker_models:
