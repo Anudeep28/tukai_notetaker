@@ -1,10 +1,12 @@
-"""Pydantic request models for the web API (Sprint 1)."""
+"""Pydantic request models for the web API (Sprint 1 + Sprint 2)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .recurrence import RECURRENCES
 
 Kind = Literal["thought", "idea", "task", "event", "decision", "question", "reference"]
 TaskStatus = Literal["open", "done"]
@@ -89,6 +91,8 @@ class TaskUpdate(BaseModel):
     dueUtc: datetime | None = None
     datePrecision: DatePrecision | None = None
     originalTimeText: str | None = Field(default=None, max_length=100)
+    recurrence: str | None = Field(default=None, max_length=20)
+    confidence: int | None = Field(default=None, ge=0, le=100)
 
     @field_validator("title")
     @classmethod
@@ -105,6 +109,20 @@ class TaskUpdate(BaseModel):
     def _original_time(cls, v: str | None) -> str | None:
         return v.strip() if v is not None else None
 
+    @field_validator("recurrence")
+    @classmethod
+    def _normalise_recurrence(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        low = v.strip().lower()
+        if low in ("", "none", "no", "never"):
+            return ""
+        if low not in RECURRENCES:
+            raise ValueError(
+                "recurrence must be one of daily, weekdays, weekly, monthly, none"
+            )
+        return low
+
     @field_validator("dueUtc")
     @classmethod
     def _normalise_due(cls, v: datetime | None) -> datetime | None:
@@ -118,7 +136,52 @@ class TaskUpdate(BaseModel):
     def _validate_patch(self) -> "TaskUpdate":
         if not self.model_fields_set:
             raise ValueError("at least one field is required")
-        for field in ("status", "title", "datePrecision", "originalTimeText"):
+        for field in (
+            "status", "title", "datePrecision", "originalTimeText",
+            "recurrence", "confidence",
+        ):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} must not be null")
         return self
+
+
+class SnoozeRequest(BaseModel):
+    """Exactly one of `minutes` (relative) or `until` (absolute ISO instant)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    minutes: int | None = Field(default=None, ge=1, le=43_200)
+    until: datetime | None = None
+
+    @field_validator("until")
+    @classmethod
+    def _normalise_until(cls, v: datetime | None) -> datetime | None:
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            raise ValueError("until must include a timezone (e.g. Z or +05:30)")
+        return v.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def _validate_snooze(self) -> "SnoozeRequest":
+        if not self.model_fields_set:
+            raise ValueError("provide either minutes or until")
+        if self.minutes is None and self.until is None:
+            raise ValueError("provide either minutes or until")
+        if self.minutes is not None and self.until is not None:
+            raise ValueError("provide only one of minutes or until")
+        return self
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(max_length=1000)
+
+    @field_validator("question")
+    @classmethod
+    def _question_non_empty(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("question must not be empty")
+        return v

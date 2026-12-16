@@ -103,6 +103,8 @@ class Settings(BaseSettings):
     login_max_attempts: int = 5
     login_window_seconds: int = 300
     scheduler_enabled: bool = True
+    # Date-only reminders ("tomorrow", "every Monday") fire at this local hour.
+    default_reminder_hour: int = Field(default=9, ge=0, le=23)
 
     @model_validator(mode="after")
     def _validate_security(self) -> "Settings":

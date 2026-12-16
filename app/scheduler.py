@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import db
+from . import db, tasks as task_service
 from .config import get_settings
 
 log = logging.getLogger(__name__)
@@ -41,26 +41,31 @@ async def dispatch_due() -> None:
         return
     tz = ZoneInfo(s.timezone)
     try:
-        tasks = await db.due_tasks()
+        rows = await db.due_tasks()
     except Exception:
         log.exception("due_tasks failed")
         return
 
-    for t in tasks:
+    for t in rows:
         due = t["due_utc"]
         local = due.astimezone(tz)
         emoji = {"reminder": "⏰", "event": "📅", "todo": "✅"}.get(t["type"], "✅")
         when = local.strftime("%a %d %b, %I:%M %p")
         if t["date_precision"] == "day":
             when = local.strftime("%a %d %b")
+        recurrence = t.get("recurrence") or ""
         msg = (
             f"{emoji} <b>{_esc(t['title'])}</b>\n"
             f"🕒 {when}\n"
             f"<i>{_esc(t.get('note_summary') or '')}</i>"
         )
+        if recurrence:
+            msg += f"\n🔁 Repeats {recurrence}"
         if await _send_telegram(msg):
-            await db.mark_notified(t["id"])
-            log.info("[reminder] sent task #%s", t["id"])
+            # For recurring tasks this also records the old occurrence as done
+            # and creates the next open occurrence.
+            await task_service.notify_telegram(t["id"])
+            log.info("[reminder] sent task #%s recurrence=%s", t["id"], recurrence or "none")
         else:
             log.warning("[reminder] delivery failed for #%s", t["id"])
 

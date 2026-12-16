@@ -13,19 +13,26 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, db, idempotency, ingest
+from . import ai, ask, db, idempotency, ingest, tasks
 from .config import get_settings
 from .ratelimit import login_limiter
-from .schemas import LoginRequest, NoteUpdate, TaskUpdate, TextIngestRequest
+from .schemas import (
+    AskRequest,
+    LoginRequest,
+    NoteUpdate,
+    SnoozeRequest,
+    TaskUpdate,
+    TextIngestRequest,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("notetaker")
@@ -38,6 +45,7 @@ _CSP = (
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "font-src 'self'; "
+    "worker-src 'self'; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "form-action 'self'; "
@@ -268,9 +276,10 @@ async def responses(request: Request):
     if (fmt.get("name") or "") == "pala_action_response":
         # Device Ask: the firmware sends its own instructions + input asking for
         # a pala_action_response JSON object (answer/action/taskIds/found/
-        # sourceNoteIds). Forward that contract to DeepSeek; do NOT store a note.
+        # sourceNoteIds). Server notes/tasks are added as additive context when
+        # available; the firmware contract and returned ids are left untouched.
         try:
-            action = await ai.answer_action(payload.get("instructions") or "", prompt)
+            action = await ask.answer_device(payload.get("instructions") or "", prompt)
         except Exception as e:
             log.exception("answer_action failed")
             _http_error(502, str(e), "upstream")
@@ -279,6 +288,18 @@ async def responses(request: Request):
         return _responses_envelope(json.dumps(action, ensure_ascii=False))
 
     transcript = _extract_transcript(prompt)
+
+    def _device_memory(memory: dict[str, Any]) -> dict[str, Any]:
+        """Keep the firmware-visible memory shape unchanged: recurrence is a
+        Sprint 2 server field and is not part of the existing Pala task schema."""
+        client_memory = dict(memory)
+        if isinstance(memory.get("tasks"), list):
+            client_memory["tasks"] = [
+                {k: v for k, v in t.items() if k != "recurrence"}
+                if isinstance(t, dict) else t
+                for t in memory["tasks"]
+            ]
+        return client_memory
 
     async def _do() -> dict[str, Any]:
         try:
@@ -292,7 +313,9 @@ async def responses(request: Request):
             "[responses] stored note #%d kind=%s tasks=%d embedded=%s",
             note_id, memory.get("kind"), len(memory.get("tasks") or []), embedded,
         )
-        return _responses_envelope(json.dumps(memory, ensure_ascii=False))
+        return _responses_envelope(
+            json.dumps(_device_memory(memory), ensure_ascii=False)
+        )
 
     try:
         return await idempotency.run(
@@ -527,6 +550,21 @@ async def api_search(
     return {"notes": [_ser(r) for r in rows], "mode": mode}
 
 
+# ── grounded Ask ──
+
+@app.post("/api/ask", dependencies=[Depends(web_auth)])
+async def api_ask(payload: AskRequest):
+    """Answer from the user's notes/tasks with validated citations and actions."""
+    try:
+        return await ask.answer_web(payload.question)
+    except RuntimeError as e:
+        log.exception("ask unavailable")
+        _http_error(503, str(e), "upstream")
+    except Exception:
+        log.exception("ask failed")
+        _http_error(502, "couldn't answer that right now", "upstream")
+
+
 # ── tasks ──
 
 @app.get("/api/tasks", dependencies=[Depends(web_auth)])
@@ -548,8 +586,37 @@ async def api_due():
 
 @app.post("/api/tasks/{task_id}/done", dependencies=[Depends(web_auth)])
 async def api_task_done(task_id: int):
-    await db.set_task_status(task_id, "done")
-    return {"ok": True}
+    result = await tasks.mark_done(task_id)
+    out: dict[str, Any] = {"ok": True}
+    if result and result.get("nextTask") is not None:
+        out["nextTask"] = _ser(result["nextTask"])
+    return out
+
+
+@app.post("/api/tasks/{task_id}/snooze", dependencies=[Depends(web_auth)])
+async def api_task_snooze(task_id: int, payload: SnoozeRequest):
+    existing = await db.get_task(task_id)
+    if existing is None:
+        _http_error(404, "task not found", "not_found")
+    if existing["status"] != "open":
+        _http_error(409, "task is already done", "conflict")
+
+    now = datetime.now(timezone.utc)
+    if payload.minutes is not None:
+        due = now + timedelta(minutes=payload.minutes)
+    else:
+        due = payload.until
+        if due is None or due <= now:
+            _http_error(422, "until must be in the future")
+
+    ok = await db.snooze_task(task_id, due)
+    if not ok:
+        current = await db.get_task(task_id)
+        if current is None:
+            _http_error(404, "task not found", "not_found")
+        _http_error(409, "task is no longer open", "conflict")
+    task = await db.get_task(task_id)
+    return {"task": _ser(task)}
 
 
 @app.patch("/api/tasks/{task_id}", dependencies=[Depends(web_auth)])
@@ -560,19 +627,25 @@ async def api_task_update(task_id: int, payload: TaskUpdate):
 
     data = payload.model_dump(exclude_unset=True)
     updates: dict[str, Any] = {}
-    if "status" in data:
-        updates["status"] = data["status"]
+    mark_done = data.get("status") == "done"
+    if "status" in data and data["status"] == "open":
+        updates["status"] = "open"
     if "title" in data:
         updates["title"] = data["title"]
     if "originalTimeText" in data:
         updates["original_time"] = data["originalTimeText"]
+    if "confidence" in data:
+        updates["confidence"] = data["confidence"]
 
     due_given = "dueUtc" in data
     prec_given = "datePrecision" in data
+    rec_given = "recurrence" in data
     if due_given:
         updates["due_utc"] = data["dueUtc"]
     if prec_given:
         updates["date_precision"] = data["datePrecision"]
+    if rec_given:
+        updates["recurrence"] = data["recurrence"]
 
     new_due = updates["due_utc"] if due_given else existing.get("due_utc")
     if new_due is None:
@@ -586,11 +659,32 @@ async def api_task_update(task_id: int, payload: TaskUpdate):
         if not prec_given and (existing.get("date_precision") or "none") == "none":
             updates["date_precision"] = "time"
 
-    ok = await db.update_task(task_id, updates)
-    if not ok:
-        _http_error(404, "task not found", "not_found")
-    task = await db.get_task(task_id)
-    return {"task": _ser(task)}
+    final_recurrence = updates["recurrence"] if rec_given else (existing.get("recurrence") or "")
+    final_precision = updates.get("date_precision", existing.get("date_precision") or "none")
+    if final_recurrence and new_due is None:
+        _http_error(422, "recurrence requires a due date; set dueUtc or clear recurrence")
+    if final_recurrence and new_due is not None and final_precision == "none":
+        updates["date_precision"] = "time"
+
+    if updates:
+        ok = await db.update_task(task_id, updates)
+        if not ok:
+            _http_error(404, "task not found", "not_found")
+
+    next_task = None
+    if mark_done:
+        result = await tasks.mark_done(task_id)
+        if result is None:
+            _http_error(404, "task not found", "not_found")
+        task = result["task"]
+        next_task = result.get("nextTask")
+    else:
+        task = await db.get_task(task_id)
+
+    response: dict[str, Any] = {"task": _ser(task)}
+    if next_task is not None:
+        response["nextTask"] = _ser(next_task)
+    return response
 
 
 # ─────────────── device reminder channel (ESP32 pull) ───────────────
@@ -621,7 +715,10 @@ async def api_reminders_pending(limit: int = 20):
             # ready-made spoken/display line for the firmware
             "say": f"Reminder: {d['title']}",
         })
+    # For recurring reminders still pending acknowledgement, the next wake
+    # should be their *next* occurrence, not the already-due current one.
     nxt = await db.next_due_for_device()
+    nxt = tasks.next_due_for_pending(nxt, rows, get_settings().timezone)
     return {
         "count": len(out),
         "reminders": out,
@@ -632,10 +729,20 @@ async def api_reminders_pending(limit: int = 20):
 @app.post("/api/reminders/{task_id}/delivered", dependencies=[Depends(device_auth)])
 async def api_reminder_delivered(task_id: int):
     """Ack that the device has displayed (and optionally spoken) a reminder."""
-    ok = await db.mark_device_notified(task_id)
+    ok = await tasks.ack_device(task_id)
     if not ok:
         _http_error(404, "reminder not pending", "not_found")
     return {"ok": True, "id": task_id}
+
+
+@app.get("/share", include_in_schema=False)
+@app.get("/share/", include_in_schema=False)
+async def share_page():
+    """Serve the PWA shell for the manifest share target (text arrives as query)."""
+    index = Path(__file__).resolve().parent.parent / "web" / "index.html"
+    if not index.is_file():
+        _http_error(404, "web app not found", "not_found")
+    return FileResponse(index, media_type="text/html")
 
 
 @app.get("/healthz")

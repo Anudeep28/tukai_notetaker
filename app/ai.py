@@ -4,12 +4,14 @@ import json
 import logging
 import random
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from .config import get_settings
+from .recurrence import first_occurrence, normalise_recurrence
 
 log = logging.getLogger(__name__)
 
@@ -137,9 +139,17 @@ Rules:
 - "tasks": ONLY for real actionable items, max 8. Empty array if none.
   Each task: title, dueUtc (ISO-8601 Zulu or "" if no date), type (todo|event|reminder),
   datePrecision (none|day|time), originalTimeText (the phrase the user actually said,
-  e.g. "tomorrow at 5"), confidence (0-100)
+  e.g. "tomorrow at 5"), confidence (0-100),
+  recurrence (none|daily|weekdays|weekly|monthly)
 - Resolve relative dates against the supplied "Now" timestamp and the supplied timezone.
 - If a due date has a time, datePrecision="time". If only a day, "day".
+- "recurrence": "daily" for every day, "weekdays" for every weekday/Mon-Fri,
+  "weekly" for every week or every named weekday ("every Monday"), "monthly" for
+  every month; "none" when the task does not repeat.
+- Recurring tasks need dueUtc for their first occurrence. If a recurring phrase
+  has no explicit time, use datePrecision="day" and resolve the first local date.
+- For date-only tasks, set datePrecision="day"; the server applies the user's
+  default reminder hour (given in the user message).
 - Never invent dates that were not stated or clearly implied.
 
 Return ONLY the JSON object, no prose, no markdown fences."""
@@ -157,7 +167,14 @@ def _extract_json(text: str) -> dict[str, Any]:
         return json.loads(m.group(0))
 
 
-def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
+def _normalise(
+    mem: dict[str, Any],
+    transcript: str,
+    *,
+    tz: str = "Asia/Kolkata",
+    default_hour: int = 9,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
     kind = (mem.get("kind") or "thought").strip().lower()
     if kind not in KINDS:
         kind = "thought"
@@ -180,6 +197,14 @@ def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
     for f in ("topics", "people", "projects", "decisions", "facts", "questions"):
         mem[f] = slist(mem.get(f))
 
+    try:
+        zone = ZoneInfo(tz)
+    except Exception:
+        zone = timezone.utc
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
     tasks = []
     for t in mem.get("tasks") or []:
         if not isinstance(t, dict) or not (t.get("title") or "").strip():
@@ -190,16 +215,45 @@ def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
         prec = (t.get("datePrecision") or "none").strip().lower()
         if prec not in ("none", "day", "time"):
             prec = "none"
+        rec = normalise_recurrence(t.get("recurrence"))
         due = (t.get("dueUtc") or "").strip()
+        due_dt: datetime | None = None
         if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", due):
             try:
-                datetime.strptime(due, "%Y-%m-%dT%H:%M:%SZ")
+                due_dt = datetime.strptime(due, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc
+                )
             except ValueError:
-                due = ""
-        else:
+                due_dt = None
+        if due_dt is None:
             due = ""
-        if not due:
+        elif prec == "day":
+            # Date-only reminders should fire at the configured local hour, not
+            # whatever UTC instant the model happened to pick.
+            local = due_dt.astimezone(zone).replace(
+                hour=default_hour, minute=0, second=0, microsecond=0
+            )
+            due_dt = local.astimezone(timezone.utc)
+            due = due_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif prec == "none":
+            prec = "time"
+
+        # Recurring phrase with no resolved first date: fall back to the first
+        # local occurrence at the default hour so it can still remind.
+        if not due_dt and rec:
+            fallback = first_occurrence(
+                rec, after=now, timezone_name=tz, hour=default_hour
+            )
+            if fallback is not None:
+                due_dt = fallback
+                due = fallback.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if prec == "none":
+                    prec = "day"
+        if not due_dt:
+            due = ""
             prec = "none"
+            rec = ""
+
         try:
             conf = int(t.get("confidence") or 0)
         except (TypeError, ValueError):
@@ -212,6 +266,7 @@ def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
                 "datePrecision": prec,
                 "originalTimeText": (t.get("originalTimeText") or "").strip()[:100],
                 "confidence": max(0, min(100, conf)),
+                "recurrence": rec,
             }
         )
     mem["tasks"] = tasks[:8]
@@ -227,6 +282,7 @@ async def classify(transcript: str, now_iso: str, tz: str) -> dict[str, Any]:
     user = (
         f"Now (UTC): {now_iso}\n"
         f"User timezone: {tz}\n"
+        f"Default reminder hour (local): {s.default_reminder_hour:02d}:00\n"
         f"Voice memo transcript:\n{transcript}"
     )
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -253,7 +309,19 @@ async def classify(transcript: str, now_iso: str, tz: str) -> dict[str, Any]:
         raise RuntimeError(f"DeepSeek HTTP {resp.status_code}")
 
     content = resp.json()["choices"][0]["message"]["content"]
-    return _normalise(_extract_json(content), transcript)
+    try:
+        now = datetime.strptime(now_iso, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except (TypeError, ValueError):
+        now = datetime.now(timezone.utc)
+    return _normalise(
+        _extract_json(content),
+        transcript,
+        tz=tz,
+        default_hour=s.default_reminder_hour,
+        now_utc=now,
+    )
 
 
 # --- Ask: answer the device's knowledge question from supplied memories ---

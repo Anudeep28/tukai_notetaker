@@ -88,6 +88,7 @@ def test_new_sprint1_settings_defaults(monkeypatch):
         "IDEMPOTENCY_TTL_SECONDS",
         "LOGIN_MAX_ATTEMPTS",
         "LOGIN_WINDOW_SECONDS",
+        "DEFAULT_REMINDER_HOUR",
     ):
         monkeypatch.delenv(name, raising=False)
     vh.clear_settings_cache()
@@ -100,6 +101,7 @@ def test_new_sprint1_settings_defaults(monkeypatch):
     assert s.idempotency_ttl_seconds == 86_400
     assert s.login_max_attempts == 5
     assert s.login_window_seconds == 300
+    assert s.default_reminder_hour == 9
     # Default is "true" per contract; tests set SCHEDULER_ENABLED=false.
     monkeypatch.delenv("SCHEDULER_ENABLED", raising=False)
     vh.clear_settings_cache()
@@ -118,8 +120,33 @@ def test_env_example_documents_sprint1_settings():
         "LOGIN_MAX_ATTEMPTS=",
         "LOGIN_WINDOW_SECONDS=",
         "SCHEDULER_ENABLED=",
+        "DEFAULT_REMINDER_HOUR=9",
     ):
         assert key in text, f".env.example does not document {key.rstrip('=')}"
+
+
+def test_default_reminder_hour_env_and_validation(monkeypatch, set_env):
+    # Default is 9 when unset.
+    monkeypatch.delenv("DEFAULT_REMINDER_HOUR", raising=False)
+    vh.clear_settings_cache()
+    assert _get_settings_or_raise().default_reminder_hour == 9
+
+    for value in (0, 7, 23):
+        set_env(DEFAULT_REMINDER_HOUR=str(value))
+        assert _get_settings_or_raise().default_reminder_hour == value
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["-1", "24", "99", "abc", "9.5"],
+    ids=["negative", "24", "99", "non-numeric", "fractional"],
+)
+def test_default_reminder_hour_out_of_range_rejected(monkeypatch, bad_value):
+    monkeypatch.setenv("DEFAULT_REMINDER_HOUR", bad_value)
+    vh.clear_settings_cache()
+    with pytest.raises(Exception) as excinfo:
+        _get_settings_or_raise()
+    vh.assert_config_error(excinfo.value)
 
 
 def test_max_audio_upload_bytes_env_is_honored(set_env):

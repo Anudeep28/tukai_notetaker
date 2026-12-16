@@ -7,12 +7,23 @@ from typing import Any
 
 from . import ai, db
 from .config import get_settings
+from .recurrence import normalise_recurrence
 
 log = logging.getLogger(__name__)
 
 
 def now_utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalise_memory_tasks(memory: dict[str, Any]) -> dict[str, Any]:
+    """Defensive normalisation for fake/provider memory that bypassed ai._normalise."""
+    tasks = memory.get("tasks")
+    if isinstance(tasks, list):
+        for task in tasks:
+            if isinstance(task, dict):
+                task["recurrence"] = normalise_recurrence(task.get("recurrence"))
+    return memory
 
 
 def filter_to_schema(memory: dict[str, Any], schema: Any) -> dict[str, Any]:
@@ -46,6 +57,7 @@ async def classify_and_store(
     memory = await ai.classify(transcript, now_utc_iso(), s.timezone)
     if schema is not None:
         memory = filter_to_schema(memory, schema)
+    memory = _normalise_memory_tasks(memory)
     vec = await _embed_memory(transcript, memory)
     note_id = await db.insert_note(
         transcript=transcript,
@@ -94,6 +106,7 @@ async def reclassify_note(note_id: int) -> dict[str, Any] | None:
     s = get_settings()
     transcript = note.get("transcript") or ""
     memory = await ai.classify(transcript, now_utc_iso(), s.timezone)
+    memory = _normalise_memory_tasks(memory)
     vec = await _embed_memory(transcript, memory)
     ok = await db.reclassify_note(
         note_id,

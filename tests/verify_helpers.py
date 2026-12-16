@@ -22,6 +22,7 @@ import subprocess
 import sys
 import types
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -98,6 +99,7 @@ BASE_ENV: dict[str, str] = {
     "IDEMPOTENCY_TTL_SECONDS": "86400",
     "LOGIN_MAX_ATTEMPTS": "5",
     "LOGIN_WINDOW_SECONDS": "300",
+    "DEFAULT_REMINDER_HOUR": "9",
     "TIMEZONE": "Asia/Kolkata",
     # Keep tests independent of a developer's/deployment's local .env file.
     "NOTETAKER_ENV_FILE": "none",
@@ -380,6 +382,7 @@ def make_task(
     original_time: str = "",
     confidence: int = 60,
     type: str = "todo",
+    recurrence: str = "",
 ) -> dict[str, Any]:
     """Build a task in the classify-output shape (camelCase keys)."""
     return {
@@ -389,7 +392,91 @@ def make_task(
         "datePrecision": date_precision,
         "originalTimeText": original_time,
         "confidence": confidence,
+        "recurrence": recurrence,
     }
+
+
+def parse_dt(value: str) -> datetime:
+    """Parse an ISO-8601 instant from JSON (Z or numeric offset)."""
+    assert value, f"expected an ISO-8601 timestamp, got {value!r}"
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def iso_z(value: datetime) -> str:
+    """Format a datetime as Zulu ISO-8601 (second precision)."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def past_due_iso(hours_ago: float = 2, minute: int = 15) -> str:
+    """A due instant safely in the past, at a wall-clock minute far from 'now'.
+
+    Used to create due tasks for recurrence tests without tripping a
+    "next occurrence" boundary while the test runs.  Rounding to `minute` can
+    move the instant forward, so re-check and step back an hour if needed.
+    """
+    now = datetime.now(timezone.utc)
+    dt = (now - timedelta(hours=hours_ago)).replace(minute=minute, second=0, microsecond=0)
+    if dt >= now - timedelta(minutes=5):
+        dt -= timedelta(hours=1)
+    return iso_z(dt)
+
+
+def future_due_iso(hours_ahead: float = 5) -> str:
+    """A due instant safely in the future (at least ~15 minutes ahead).
+
+    Rounding down to minute 15 can otherwise turn a small `hours_ahead` (e.g.
+    0.5) into a time that is already due by the time the request runs; if the
+    rounded instant is too close, add an hour so "future" stays future.
+    """
+    now = datetime.now(timezone.utc)
+    dt = (now + timedelta(hours=hours_ahead)).replace(minute=15, second=0, microsecond=0)
+    if dt < now + timedelta(minutes=10):
+        dt += timedelta(hours=1)
+    return iso_z(dt)
+
+
+def reference_next_occurrence(
+    due_iso: str,
+    rule: str,
+    *,
+    after: datetime | None = None,
+    timezone_name: str = "Asia/Kolkata",
+) -> str:
+    """Independent reference implementation of the Sprint 2 recurrence rules.
+
+    Used by API tests to compute the expected next occurrence without calling
+    the app's own recurrence helper (keeps the verification independent).
+    """
+    import calendar
+    from zoneinfo import ZoneInfo
+
+    due = parse_dt(due_iso)
+    cutoff = after or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    local = due.astimezone(ZoneInfo(timezone_name))
+    for _ in range(100_000):
+        if rule == "daily":
+            local = local + timedelta(days=1)
+        elif rule == "weekly":
+            local = local + timedelta(days=7)
+        elif rule == "weekdays":
+            local = local + timedelta(days=1)
+            while local.weekday() >= 5:
+                local = local + timedelta(days=1)
+        elif rule == "monthly":
+            year = local.year + (1 if local.month == 12 else 0)
+            month = 1 if local.month == 12 else local.month + 1
+            last_day = calendar.monthrange(year, month)[1]
+            local = local.replace(year=year, month=month, day=min(local.day, last_day))
+        else:
+            raise ValueError(f"unsupported recurrence: {rule!r}")
+        candidate = local.astimezone(timezone.utc)
+        if candidate > cutoff:
+            return iso_z(candidate)
+    raise AssertionError("reference_next_occurrence did not converge")
 
 
 def default_memory(transcript: str) -> dict[str, Any]:
@@ -417,6 +504,7 @@ class FakeAI:
         self.transcribe_handler: Callable[..., Any] | None = None
         self.classify_handler: Callable[..., Any] | None = None
         self.embed_handler: Callable[[str], Any] | None = None
+        self.answer_handler: Callable[..., Any] | None = None
         self.answer_result: dict[str, Any] | None = None
 
         # Memory selection for classify(): exact transcript match wins, then
@@ -510,6 +598,11 @@ class FakeAI:
         self.answer_calls.append({"instructions": instructions, "prompt": prompt})
         if self.answer_error is not None:
             raise self.answer_error
+        if self.answer_handler is not None:
+            result = self.answer_handler(instructions, prompt)
+            if inspect.isawaitable(result):
+                result = await result
+            return copy.deepcopy(result)
         if self.answer_result is not None:
             return copy.deepcopy(self.answer_result)
         return {
@@ -851,8 +944,10 @@ TASK_REQUIRED_FIELDS = {
     "notified_at",
     "device_notified_at",
     "created_utc",
+    "recurrence",
 }
 TASK_LIST_EXTRA_FIELDS = {"note_title", "note_summary"}
+TASK_RECURRENCES = ("", "daily", "weekdays", "weekly", "monthly")
 
 
 def assert_task_shape(task: dict[str, Any], *, with_note: bool = False) -> None:
@@ -862,6 +957,10 @@ def assert_task_shape(task: dict[str, Any], *, with_note: bool = False) -> None:
     missing = required - set(task)
     assert not missing, f"task missing contract fields {sorted(missing)}: {task!r}"
     assert task["status"] in ("open", "done"), f"unexpected task status: {task!r}"
+    assert task["recurrence"] in TASK_RECURRENCES, (
+        f"unexpected task recurrence: {task['recurrence']!r}"
+    )
+    assert 0 <= int(task["confidence"]) <= 100, f"task confidence out of range: {task!r}"
 
 
 def assert_note_shape(note: dict[str, Any]) -> None:

@@ -171,6 +171,9 @@ def test_security_headers_and_csp(client):
     csp = resp.headers.get("content-security-policy") or ""
     assert "script-src 'self'" in csp, f"CSP must restrict scripts to 'self'; got {csp!r}"
     assert "object-src 'none'" in csp
+    assert "worker-src 'self'" in csp, (
+        f"Sprint 2 CSP must allow the same-origin service worker (worker-src 'self'); got {csp!r}"
+    )
     assert resp.headers.get("referrer-policy"), "Referrer-Policy header missing"
 
     # API responses should not be cached (auth data / notes).

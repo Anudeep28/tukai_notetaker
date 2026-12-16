@@ -9,10 +9,11 @@ Record a thought, a task, or a reminder into the device; the backend transcribes
 1. **Record & transcribe** — the device uploads a WAV; `POST /v1/audio/transcriptions` forwards it to ElevenLabs Scribe.
 2. **Understand** — DeepSeek classifies the transcript into a structured memory: `title`, `summary`, `kind` (`thought` / `idea` / `task` / `event` / `decision` / `question` / `reference`), `tasks` with due times, `people`, `projects`, `topics`.
 3. **Store & search** — notes and tasks go into Postgres. Every capture (device or web) is embedded with a local `all-MiniLM-L6-v2` model (CPU, private); `/api/search` blends keyword and semantic results (reciprocal-rank fusion) and also matches task titles.
-4. **Review & correct** — a login-gated PWA at `/` shows notes, tasks and search. Sprint 1 adds a note workspace: full transcript, editable fields, task done/reopen, reclassify, delete, load-more, and a reminders view.
-5. **Reminders** — a 60 s scheduler pushes due tasks/reminders to Telegram; independently, the device pulls `GET /api/reminders/pending` on wake, displays a `REMINDER` screen and — when `TTS_ENABLED=true` — speaks it aloud via `/v1/audio/speech`, acknowledges delivery, and sets an RTC wake timer for the next due reminder so it wakes by itself even when asleep.
-6. **Ask** — a long press on the device asks a question about your notes. The backend answers through DeepSeek (the firmware's `pala_action_response` JSON contract) and can read the answer aloud using ElevenLabs TTS (`POST /v1/audio/speech`, 24 kHz PCM).
+4. **Review & correct** — a login-gated PWA at `/` shows notes, tasks and search. The note workspace has the full transcript, editable fields, task done/reopen, reclassify, delete, and load-more. Reminders are grouped by due window, with a **Needs review** queue for low-confidence dates, snooze presets, and recurring-task controls.
+5. **Reminders 2.0** — a 60 s scheduler pushes due tasks/reminders to Telegram; independently, the device pulls `GET /api/reminders/pending` on wake, displays a `REMINDER` screen and — when `TTS_ENABLED=true` — speaks it aloud via `/v1/audio/speech`, acknowledges delivery, and sets an RTC wake timer. Tasks can repeat (`daily`, `weekdays`, `weekly`, `monthly`): finishing or acknowledging an occurrence creates the next one, and the device's next wake time includes it. Date-only reminders fire at a configurable local hour (`DEFAULT_REMINDER_HOUR`, 9am by default) instead of arbitrary UTC midnight.
+6. **Ask** — a long press on the device asks a question about your notes. The backend now retrieves relevant server notes/tasks and adds them as context before asking DeepSeek, while preserving the firmware's `pala_action_response` contract. The web app has an **Ask** tab that answers from your archive with validated note citations and task ids; Ask never stores a note. Device answers can still be spoken via ElevenLabs TTS.
 7. **Capture once** — capture endpoints are idempotent: explicit `Idempotency-Key` headers are honored for 24 h, and without a header identical content is treated as a retry for a short window. That makes device/network retries safe without duplicating notes.
+8. **Offline & share** — the PWA registers a service worker, caches its shell for offline use, accepts shared text via the manifest share target (`/share`), and queues quick-text notes offline in `localStorage` (idempotent flush on reconnect). Web Push and Telegram inline callback buttons are not part of this release yet; the e-paper reminder channel and Telegram messages remain the notification paths.
 
 ## Architecture
 
@@ -35,16 +36,19 @@ Record a thought, a task, or a reminder into the device; the backend transcribes
 | Path | What |
 |---|---|
 | `app/main.py` | FastAPI app: OpenAI-compatible `/v1/*` shim for the device + `/api/*` for the web app |
-| `app/ai.py` | ElevenLabs STT & TTS, DeepSeek classify / ask, local sentence-transformers embeddings, upstream retries |
+| `app/ai.py` | ElevenLabs STT & TTS, DeepSeek classify / ask, local sentence-transformers embeddings, upstream retries, default-hour/recurrence normalisation |
+| `app/recurrence.py` | Local-time recurrence math (`daily`/`weekdays`/`weekly`/`monthly`) and fallback first-occurrence helpers |
+| `app/tasks.py` | Task lifecycle helpers: complete/repeat, device ack, Telegram delivery, recurring next-wake calculation |
+| `app/ask.py` | Grounded Ask: hybrid retrieval, context formatting, device/web answer validation |
 | `app/ingest.py` | Shared capture pipeline: classify → schema filter → embed → store; note edit/reclassify/backfill |
 | `app/idempotency.py` | Explicit-key + content-hash capture dedupe, backed by Postgres + advisory locks |
-| `app/db.py` | Postgres schema + queries (notes, tasks, hybrid search, idempotency, backfill) |
-| `app/schemas.py` | Pydantic request models for note/task edits and login |
+| `app/db.py` | Postgres schema + queries (notes, tasks, recurrence, hybrid search, idempotency, backfill) |
+| `app/schemas.py` | Pydantic request models for note/task edits, snooze, Ask and login |
 | `app/ratelimit.py` | Per-IP failed-login limiter |
 | `app/scheduler.py` | APScheduler job (every 60 s) pushing due reminders to Telegram |
 | `app/backfill.py` | CLI to embed notes captured before Sprint 1 |
 | `app/config.py` | Pydantic settings — everything comes from env / `.env`; fail-closed secret validation |
-| `web/` | Login-gated PWA (notes workspace, reminders, record) served at `/` |
+| `web/` | Login-gated PWA (notes workspace, reminders, record, Ask), service worker `sw.js`, manifest/icons, share target |
 | `tests/` | Pytest integration suite (`test_*.py`) plus operator scripts (`key_check.py`, `audit_auth.py`, `e2e.sh`, …) |
 | `docs/ROTATING-KEYS.md` | How to rotate keys and recreate the container |
 | `Dockerfile`, `docker-compose.yml` | Container image (bakes the embedding model) and compose file |
@@ -76,6 +80,10 @@ docker compose exec notetaker python -m app.backfill
 ```
 
 `--all` re-embeds every note (for example after changing the embedding model).
+Upgrading from Sprint 1 to Sprint 2 needs no backfill: the `recurrence` column is
+added automatically on startup. Optionally set `DEFAULT_REMINDER_HOUR` (default
+`9`) before restarting. A fresh PWA install may require a hard reload so the new
+service worker and manifest are picked up.
 
 Create the database/user first, e.g.:
 
@@ -112,6 +120,7 @@ All variables go in `.env` (see `.env.example`). The important ones:
 | `IDEMPOTENCY_TTL_SECONDS` | no | replay lifetime for explicit `Idempotency-Key` headers (default 86400) |
 | `LOGIN_MAX_ATTEMPTS`, `LOGIN_WINDOW_SECONDS` | no | per-IP failed-login limit (defaults 5 per 300 s → 429 + `Retry-After`) |
 | `SCHEDULER_ENABLED` | no | `false` disables the Telegram due-reminder dispatcher only (default `true`) |
+| `DEFAULT_REMINDER_HOUR` | no | local hour 0–23 for date-only reminders and recurring tasks with no explicit time (default `9`) |
 | `ELEVENLABS_API_KEY_TTS` | no | text-to-speech for spoken ask answers |
 | `ELEVENLABS_VOICE_ID` | no | ElevenLabs voice id for TTS |
 | `TTS_ENABLED` | no | `true` to enable `/v1/audio/speech` (default `false` → 204) |
@@ -132,11 +141,11 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | Endpoint | What it does |
 |---|---|
 | `POST /v1/audio/transcriptions` | WAV/audio in → transcript text out (ElevenLabs Scribe). Upload cap enforced; idempotent by audio hash or `Idempotency-Key`. |
-| `POST /v1/responses` | OpenAI Responses-style envelope. The device sends a JSON schema in `text.format`; if `name == "pala_action_response"` the backend answers an Ask question (`{answer, action, taskIds, found, sourceNoteIds}`), otherwise it classifies the transcript into a memory, embeds it and stores a note. Returns `status=completed` with the JSON as `output_text`. Content-hash/explicit-key idempotent. |
+| `POST /v1/responses` | OpenAI Responses-style envelope. The device sends a JSON schema in `text.format`; if `name == "pala_action_response"` the backend answers an Ask question (`{answer, action, taskIds, found, sourceNoteIds}`), now with relevant server notes/tasks added as context (response contract and returned ids unchanged); otherwise it classifies the transcript into a memory, embeds it and stores a note (`recurrence` is stored server-side but stripped from the device-visible task objects). Returns `status=completed` with the JSON as `output_text`. Content-hash/explicit-key idempotent. |
 | `POST /v1/embeddings` | 256-dim embedding of the input (local MiniLM, truncated + L2-normalised). Contract unchanged for firmware. |
 | `POST /v1/audio/speech` | TTS (ElevenLabs PCM 24 kHz mono s16le). Returns `204` when `TTS_ENABLED=false`. |
-| `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer |
-| `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed |
+| `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer (includes the next occurrence of pending recurring tasks) |
+| `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed; recurring tasks advance to the next open occurrence |
 
 ### Web app — `Authorization: Bearer <token from POST /api/login>`
 
@@ -148,10 +157,12 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `PATCH /api/notes/{id}` | Edit `title`, `summary`, `kind`, `importance`, `topics`, `people`, `projects`, `decisions`, `facts`, `questions`; refreshes search + embedding |
 | `DELETE /api/notes/{id}` | Delete a note (tasks cascade) |
 | `POST /api/notes/{id}/reclassify` | Re-run classification on the stored transcript; replaces open tasks, keeps completed tasks |
-| `GET /api/tasks` | Tasks filtered by `status` (`open` default, or `done`) |
-| `PATCH /api/tasks/{id}` | Update `status` (`open`/`done`), `title`, `dueUtc`, `datePrecision`, `originalTimeText` |
-| `POST /api/tasks/{id}/done` | Mark a task done (kept for backward compatibility) |
+| `GET /api/tasks` | Tasks filtered by `status` (`open` default, or `done`); includes `recurrence` and `confidence` |
+| `PATCH /api/tasks/{id}` | Update `status`, `title`, `dueUtc`, `datePrecision`, `originalTimeText`, `recurrence`, `confidence`; completing a recurring task returns `{task, nextTask}` |
+| `POST /api/tasks/{id}/snooze` | `{minutes}` or aware ISO `{until}`; moves an open task into the future, clears both notification channels; 404/409/422 |
+| `POST /api/tasks/{id}/done` | Mark a task done (legacy; recurring tasks also return `nextTask`) |
 | `GET /api/tasks/due` | Due, not-yet-notified tasks |
+| `POST /api/ask` | Grounded question answering (`{question}`) → `{answer, action, taskIds, found, sourceNoteIds, sources}`; citations/tasks validated against retrieved notes/tasks |
 | `GET /api/search?q=&limit=` | Hybrid keyword + semantic search; returns `{notes, mode}` where mode is `"hybrid"` or `"keyword"`; results include tasks |
 | `POST /api/ingest` | Upload audio from the web → STT → classify → store; upload cap + idempotency |
 | `POST /api/notes/text` | Quick text capture (`{text}`); idempotent |
@@ -165,10 +176,32 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 - Uploads larger than `MAX_AUDIO_UPLOAD_BYTES` → HTTP 413.
 - The OpenAPI docs are off unless `ENABLE_DOCS=true`; CORS is off for cross-origin unless `CORS_ORIGINS` is set. Responses carry CSP and related security headers.
 
+### Recurring reminders, snooze and review
+
+- Task `recurrence` is one of `daily`, `weekdays`, `weekly`, `monthly` (or empty). Completion, device acknowledgement and successful Telegram delivery each close the current occurrence and create the next open occurrence (the old row is kept as done history). Recurrence follows local wall-clock time in `TIMEZONE`; monthly dates clamp to month end and advance iteratively.
+- `POST /api/tasks/{id}/snooze` takes exactly one of `minutes` (1–43200) or an aware ISO `until`; it moves an open task forward, sets precision to `time`, clears `notified_at`/`device_notified_at`, and keeps the recurrence. The device picks up the new due time through its normal pending/next-due pulls.
+- Date-only tasks are normalised to `DEFAULT_REMINDER_HOUR` in local time. Recurring tasks with no date get their first occurrence at the next interval boundary at that hour.
+- Tasks carry a `confidence` (0–100). The Reminders UI puts dated tasks below 70 into a **Needs review** section with their original wording; **Looks right** sets confidence to 100. The task PATCH API accepts `confidence` too.
+- `GET /api/reminders/pending` keeps its device-facing shape; `nextDueUtc` now also considers the next occurrence of currently pending recurring reminders, so the ESP32's RTC wake timer keeps ticking across repeats.
+
+### Grounded Ask
+
+- Device Ask (`/v1/responses`, `pala_action_response`): the server retrieves up to 5 notes (hybrid search) and 12 open tasks, injects them into the prompt as server context, and asks DeepSeek. When the archive has no notes/tasks to add, the device prompt is passed through unchanged. The response keys and returned ids are not rewritten, so existing firmware and any device-supplied memory context still work.
+- Web Ask (`POST /api/ask`): answers from the same retrieval, then validates the result — cited note ids are limited to retrieved notes (with `sources` metadata), task ids are limited to open tasks included in context, and `complete_*` actions with no valid task id become `clarify`. Actions are *not* executed server-side; use the reminders UI. An empty answer falls back to a not-found sentence with `found=false`.
+- Ask never stores a note and is not idempotency-cached. Retrieval failures fall back gracefully; DeepSeek failures return 503/502.
+
+### PWA offline, share target and icons
+
+- `web/sw.js` caches the app shell and serves it when offline. Navigations are network-first with a cached `/index.html` fallback; static assets are cache-first/stale-while-revalidate. `/api/*` and `/v1/*` are never cached.
+- `GET /share` (and `/share/`) serves the PWA for the manifest share target: shared `title`/`text`/`url` is composed and prefilled into the Record quick-text box, then the URL is reset to `/`.
+- Saving quick text while offline (or on a network error) queues it in `localStorage` under `nt_offline_queue_v1` using the same idempotency key; the queue flushes on login and on reconnect. Notes/reminders can't be browsed offline; audio recording still needs a connection.
+- The manifest now references local PNG icons (`/icon-192.png`, `/icon-512.png`) and declares the share target. Web Push notifications and Telegram inline callback buttons are not included yet.
+
 ### Open
 
 - `GET /healthz` → `{"ok": true, "service": "notetaker"}`
 - `GET /` → the PWA
+- `GET /share` → the PWA shell for the share target
 
 ## The device
 
@@ -178,7 +211,9 @@ The ESP32 firmware that talks to this backend is **not part of this repository**
 - the HTTPS host of this server (TLS CA baked in at build time — changing the hostname means rebuilding the firmware),
 - Wi-Fi 2.4 GHz only (ESP32-S3 limitation).
 
-The firmware speaks the OpenAI-style endpoints above; see `app/main.py` for the exact contracts (`_responses_envelope`, `pala_action_response`). Sprint 1 keeps those contracts backward compatible.
+The firmware speaks the OpenAI-style endpoints above; see `app/main.py` for the exact contracts (`_responses_envelope`, `pala_action_response`). Sprint 1 and Sprint 2 keep those contracts backward compatible — no firmware update is required for Ask grounding, recurrence, snooze, the new default reminder hour or offline/share support. Server-side recurrence is stripped from the task objects returned to the device, so its capture schema is unchanged.
+
+When upgrading an existing Sprint 1 install, Sprint 2 adds the `recurrence` column automatically on startup (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`); no backfill is required. Optionally set `DEFAULT_REMINDER_HOUR` before restarting.
 
 ## Development & operations
 
@@ -198,8 +233,8 @@ The firmware speaks the OpenAI-style endpoints above; see `app/main.py` for the 
   variable is unset) is `postgresql://postgres@127.0.0.1:5432/notetaker_verify`.
   The suite ignores any `.env` in the working directory (`NOTETAKER_ENV_FILE` is
   disabled for tests); APScheduler is not required (the suite injects a small
-  fake when absent); Node is optional and only used for the `web/app.js` syntax
-  check.
+  fake when absent); Node is optional and only used for syntax/static checks of
+  the frontend/service-worker assets.
 - `tests/key_check.py` — proves the configured DeepSeek / ElevenLabs keys actually work (it hits the live `/v1/responses` and `/v1/audio/transcriptions`).
 - `tests/audit_auth.py` — read-only auth audit of every public route (expects 401 without a token).
 - `tests/e2e.sh` — end-to-end smoke test (creates a note, searches it). Reads `DEVICE_TOKEN` / `WEB_PASSWORD` from the environment or `/opt/notetaker/.env`.

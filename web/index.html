@@ -62,6 +62,8 @@
   </header>
 
   <main id="main" class="main" tabindex="-1">
+    <div id="offlineBanner" class="offline-banner" role="status" aria-live="polite" hidden></div>
+
     <!-- Inbox -->
     <section id="view-inbox" class="view" aria-labelledby="inboxTitle">
       <h2 id="inboxTitle" class="sr-only">Inbox</h2>
@@ -152,6 +154,27 @@
         </form>
       </div>
     </section>
+
+    <!-- Ask -->
+    <section id="view-ask" class="view" aria-labelledby="askTitle" hidden>
+      <div class="view-head">
+        <div class="view-head-text">
+          <h2 id="askTitle" class="view-title">Ask</h2>
+          <p class="view-sub">Ask a question about your notes and tasks. Answers cite the notes they came from.</p>
+        </div>
+      </div>
+      <div class="card ask-card">
+        <form id="askForm" class="ask-form" novalidate>
+          <label class="sr-only" for="askInput">Question</label>
+          <textarea id="askInput" class="textarea ask-input" rows="3" maxlength="1000" placeholder="What did I decide about the website redesign?" autocomplete="off" autocapitalize="sentences" enterkeyhint="send"></textarea>
+          <div class="ask-actions">
+            <span id="askCount" class="ask-count">0 / 1000</span>
+            <button type="submit" id="askBtn" class="btn ask-submit" disabled>Ask</button>
+          </div>
+        </form>
+      </div>
+      <div id="askResult" class="region"></div>
+    </section>
   </main>
 
   <nav class="bottom-nav" aria-label="Primary">
@@ -182,6 +205,16 @@
           </svg>
         </span>
         <span>Record</span>
+      </button>
+      <button type="button" class="nav-btn" data-action="nav" data-view="ask">
+        <span class="nav-ico" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/>
+            <path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>
+            <path d="M5 17l.5 1.3 1.3.5-1.3.5L5 20.6l-.5-1.3-1.3-.5 1.3-.5z"/>
+          </svg>
+        </span>
+        <span>Ask</span>
       </button>
     </div>
   </nav>

@@ -10,12 +10,14 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 
 from .config import get_settings
+from .recurrence import normalise_recurrence
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     confidence      SMALLINT NOT NULL DEFAULT 0,
     type            TEXT NOT NULL DEFAULT 'todo',
     status          TEXT NOT NULL DEFAULT 'open',
+    recurrence      TEXT NOT NULL DEFAULT '',
     notified_at     TIMESTAMPTZ,
     device_notified_at TIMESTAMPTZ,
     created_utc     TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -114,6 +117,8 @@ _TASK_FIELD_TO_COLUMN = {
     "due_utc": "due_utc",
     "date_precision": "date_precision",
     "original_time": "original_time",
+    "recurrence": "recurrence",
+    "confidence": "confidence",
 }
 
 
@@ -159,6 +164,10 @@ async def init_db() -> None:
             await cur.execute(
                 "ALTER TABLE notes ADD COLUMN IF NOT EXISTS "
                 "updated_utc TIMESTAMPTZ NOT NULL DEFAULT now()"
+            )
+            await cur.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
+                "recurrence TEXT NOT NULL DEFAULT ''"
             )
         await conn.commit()
     finally:
@@ -257,8 +266,8 @@ async def insert_note(
                     """
                     INSERT INTO tasks
                         (note_id, title, due_utc, date_precision,
-                         original_time, confidence, type)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                         original_time, confidence, type, recurrence)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         note_id,
@@ -268,6 +277,7 @@ async def insert_note(
                         t.get("originalTimeText") or "",
                         int(t.get("confidence") or 0),
                         t.get("type") or "todo",
+                        normalise_recurrence(t.get("recurrence")),
                     ),
                 )
         await conn.commit()
@@ -404,8 +414,8 @@ async def reclassify_note(
                     """
                     INSERT INTO tasks
                         (note_id, title, due_utc, date_precision,
-                         original_time, confidence, type)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                         original_time, confidence, type, recurrence)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         note_id,
@@ -415,6 +425,7 @@ async def reclassify_note(
                         t.get("originalTimeText") or "",
                         int(t.get("confidence") or 0),
                         t.get("type") or "todo",
+                        normalise_recurrence(t.get("recurrence")),
                     ),
                 )
 
@@ -556,7 +567,7 @@ async def pending_for_device(limit: int = 20):
             await cur.execute(
                 """
                 SELECT t.id, t.title, t.type, t.date_precision,
-                       t.due_utc, t.original_time, t.confidence
+                       t.due_utc, t.original_time, t.confidence, t.recurrence
                 FROM tasks t
                 WHERE t.status = 'open'
                   AND t.due_utc IS NOT NULL
@@ -600,6 +611,86 @@ async def mark_device_notified(task_id: int) -> bool:
             row = await cur.fetchone()
         await conn.commit()
     return row is not None
+
+
+async def complete_occurrence(
+    task_id: int,
+    *,
+    next_due: datetime | None,
+    device_ack: bool = False,
+    telegram_sent: bool = False,
+) -> dict[str, int | None] | None:
+    """Mark an open task done and, when recurring, create the next occurrence.
+
+    Used by web "done", device acknowledgement and Telegram delivery. The old
+    row is kept as history (status=done); the new row is open with no
+    notifications. Returns None if the task is missing or not open.
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
+            row = await cur.fetchone()
+            if row is None or row["status"] != "open":
+                await conn.rollback()
+                return None
+
+            sets = ["status = 'done'"]
+            if device_ack:
+                sets.append("device_notified_at = now()")
+            if telegram_sent:
+                sets.append("notified_at = now()")
+            await cur.execute(
+                f"UPDATE tasks SET {', '.join(sets)} WHERE id = %s", (task_id,)
+            )
+
+            new_id: int | None = None
+            recurrence = row.get("recurrence") or ""
+            if next_due is not None and recurrence:
+                precision = "day" if (row.get("date_precision") or "") == "day" else "time"
+                await cur.execute(
+                    """
+                    INSERT INTO tasks
+                        (note_id, title, due_utc, date_precision, original_time,
+                         confidence, type, recurrence, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open')
+                    RETURNING id
+                    """,
+                    (
+                        row.get("note_id"),
+                        row["title"],
+                        next_due,
+                        precision,
+                        row.get("original_time") or "",
+                        int(row.get("confidence") or 0),
+                        row.get("type") or "todo",
+                        recurrence,
+                    ),
+                )
+                inserted = await cur.fetchone()
+                new_id = inserted["id"] if inserted else None
+        await conn.commit()
+    return {"old_id": task_id, "new_id": new_id}
+
+
+async def snooze_task(task_id: int, due_utc: datetime) -> bool:
+    """Move an open task's due time into the future and clear both channels."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE tasks
+                SET due_utc = %s,
+                    date_precision = 'time',
+                    status = 'open',
+                    notified_at = NULL,
+                    device_notified_at = NULL
+                WHERE id = %s AND status = 'open'
+                """,
+                (due_utc, task_id),
+            )
+            updated = cur.rowcount > 0
+        await conn.commit()
+    return updated
 
 
 async def search_lexical(q: str, limit: int = 20):

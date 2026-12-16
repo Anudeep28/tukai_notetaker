@@ -19,7 +19,18 @@
   const IMPORTANCE_LABELS = ['Trivial', 'Normal', 'Important', 'Critical'];
   const TASK_TYPES = ['reminder', 'event', 'todo'];
   const TASK_TYPE_LABELS = { reminder: 'Reminder', event: 'Event', todo: 'To-do' };
-  const VIEWS = ['inbox', 'tasks', 'record'];
+  const RECURRENCES = ['daily', 'weekdays', 'weekly', 'monthly'];
+  const RECURRENCE_LABELS = { daily: 'Daily', weekdays: 'Weekdays', weekly: 'Weekly', monthly: 'Monthly' };
+  const RECURRENCE_OPTIONS = [
+    ['', 'None'],
+    ['daily', 'Daily'],
+    ['weekdays', 'Weekdays'],
+    ['weekly', 'Weekly'],
+    ['monthly', 'Monthly'],
+  ];
+  const VIEWS = ['inbox', 'tasks', 'record', 'ask'];
+  const REVIEW_CONFIDENCE = 70;
+  const OFFLINE_QUEUE_KEY = 'nt_offline_queue_v1';
 
   const NOTES_PAGE_SIZE = 30;
   const SEARCH_LIMIT = 20;
@@ -52,6 +63,11 @@
     note: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
     refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
     chevronDown: '<path d="m6 9 6 6 6-6"/>',
+    chevronRight: '<path d="m9 18 6-6-6-6"/>',
+    repeat: '<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+    wifiOff: '<path d="M2 2l20 20"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.9a10 10 0 0 1 4.2-2.4"/><path d="M15 10.6a10 10 0 0 1 4 2.3"/><path d="M2 8.8a15 15 0 0 1 4.2-2.6"/><path d="M10.7 6.1A15 15 0 0 1 22 8.8"/><circle cx="12" cy="20" r=".8" fill="currentColor" stroke="none"/>',
+    sparkles: '<path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
+    cloudOff: '<path d="M3 3l18 18"/><path d="M8.5 8.5A5 5 0 0 0 7 18h9"/><path d="M17.5 17.5A5 5 0 0 0 18 7.5h-1.3"/>',
   };
 
   const MONTH_DAY = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
@@ -197,6 +213,11 @@
     const t = raw && typeof raw === 'object' ? raw : {};
     const type = asText(t.type).toLowerCase();
     const precision = asText(t.date_precision || 'none').toLowerCase();
+    let confidence = Number(t.confidence);
+    if (!Number.isFinite(confidence)) confidence = 0;
+    confidence = Math.max(0, Math.min(100, Math.round(confidence)));
+    const recRaw = asText(t.recurrence).trim().toLowerCase();
+    const recurrence = recRaw === 'none' ? '' : (RECURRENCES.includes(recRaw) ? recRaw : '');
     return {
       id: t.id,
       note_id: t.note_id,
@@ -208,7 +229,8 @@
       original_time: asText(t.original_time),
       type: TASK_TYPES.includes(type) ? type : 'todo',
       status: asText(t.status).toLowerCase() === 'done' ? 'done' : 'open',
-      confidence: Number.isFinite(Number(t.confidence)) ? Number(t.confidence) : 0,
+      confidence,
+      recurrence,
       created_utc: t.created_utc || null,
     };
   }
@@ -317,6 +339,69 @@
     if (task.type === 'reminder') return 'bell';
     if (task.type === 'event') return 'calendar';
     return 'check';
+  }
+
+  function recurrenceLabel(value) {
+    return RECURRENCE_LABELS[value] || '';
+  }
+
+  function repeatBadgeHtml(recurrence) {
+    const label = recurrenceLabel(recurrence);
+    if (!label) return '';
+    return `<span class="repeat-badge" title="${esc(`Repeats ${label.toLowerCase()}`)}">${svgIcon('repeat', 'ico-xs')}<span>${esc(label)}</span></span>`;
+  }
+
+  function confidencePillHtml(confidence) {
+    const value = Math.max(0, Math.min(100, Math.round(Number.isFinite(Number(confidence)) ? Number(confidence) : 0)));
+    const low = value < REVIEW_CONFIDENCE;
+    return `<span class="conf-pill${low ? ' is-low' : ''}" title="Task confidence: ${value}%">Confidence ${value}%</span>`;
+  }
+
+  function isNeedsReview(task) {
+    if (!task || task.status === 'done') return false;
+    if (!parseDate(task.due_utc)) return false;
+    return Number(task.confidence) < REVIEW_CONFIDENCE;
+  }
+
+  function snoozePayload(preset) {
+    if (preset === '10m') return { minutes: 10 };
+    if (preset === '1h') return { minutes: 60 };
+    if (preset === 'tomorrow9') {
+      const until = new Date();
+      until.setDate(until.getDate() + 1);
+      until.setHours(9, 0, 0, 0);
+      return { until: until.toISOString() };
+    }
+    return null;
+  }
+
+  function snoozeToastMessage(preset) {
+    if (preset === '10m') return 'Snoozed for 10 minutes';
+    if (preset === '1h') return 'Snoozed for 1 hour';
+    if (preset === 'tomorrow9') return 'Snoozed until tomorrow at 9:00 AM';
+    return 'Snoozed';
+  }
+
+  function snoozeMenuHtml(task, opts = {}) {
+    if (!task || task.status === 'done') return '';
+    const id = asId(task.id);
+    const busy = Boolean(opts.busy);
+    return `<details class="snooze${opts.inline ? ' snooze-inline' : ''}">
+      <summary class="snooze-toggle" title="Snooze this task" aria-label="${esc(`Snooze: ${task.title || 'task'}`)}">${svgIcon('clock', 'ico-xs')}<span>Snooze</span></summary>
+      <div class="snooze-menu">
+        <button type="button" class="snooze-option" data-action="snooze-task" data-task-id="${esc(id)}" data-preset="10m"${busy ? ' disabled' : ''}>In 10 minutes</button>
+        <button type="button" class="snooze-option" data-action="snooze-task" data-task-id="${esc(id)}" data-preset="1h"${busy ? ' disabled' : ''}>In 1 hour</button>
+        <button type="button" class="snooze-option" data-action="snooze-task" data-task-id="${esc(id)}" data-preset="tomorrow9"${busy ? ' disabled' : ''}>Tomorrow at 9:00 AM</button>
+      </div>
+    </details>`;
+  }
+
+  function mergeTaskFields(base, updated) {
+    return Object.assign({}, base, updated, {
+      note_id: updated.note_id == null ? base.note_id : updated.note_id,
+      note_title: updated.note_title || base.note_title,
+      note_summary: updated.note_summary || base.note_summary,
+    });
   }
 
   // ── API layer ──────────────────────────────────────────────
@@ -450,6 +535,12 @@
     searchResults: $id('searchResults'),
     notesRegion: $id('notesRegion'),
     tasksRegion: $id('tasksRegion'),
+    offlineBanner: $id('offlineBanner'),
+    askForm: $id('askForm'),
+    askInput: $id('askInput'),
+    askBtn: $id('askBtn'),
+    askCount: $id('askCount'),
+    askResult: $id('askResult'),
     recordBtn: $id('recordBtn'),
     recordTimer: $id('recordTimer'),
     recordStatus: $id('recordStatus'),
@@ -519,6 +610,12 @@
   function emptyText() {
     return { busy: false, pending: null, saved: null, error: null };
   }
+  function emptyAsk() {
+    return { question: '', result: null, loading: false, error: null, seq: 0 };
+  }
+  function emptyOffline() {
+    return { online: true, queue: [], flushing: false, error: null, seq: 0 };
+  }
 
   const state = {
     token: '',
@@ -531,6 +628,9 @@
     modal: emptyModal(),
     record: emptyRecord(),
     text: emptyText(),
+    ask: emptyAsk(),
+    offline: emptyOffline(),
+    shareDraftPending: false,
     login: { busy: false, cooldownUntil: 0, cooldownTimer: null },
     toastTimer: null,
   };
@@ -692,9 +792,15 @@
       state.epoch += 1;
       hideGate();
       refreshCurrentView();
-      window.requestAnimationFrame(() => {
-        try { els.main.focus({ preventScroll: true }); } catch (err) { /* ignore */ }
-      });
+      renderOfflineBanner();
+      flushOfflineQueue();
+      if (state.shareDraftPending) {
+        revealSharedDraft();
+      } else {
+        window.requestAnimationFrame(() => {
+          try { els.main.focus({ preventScroll: true }); } catch (err) { /* ignore */ }
+        });
+      }
     } catch (err) {
       state.login.busy = false;
       if (err.status === 429) {
@@ -765,6 +871,10 @@
     state.epoch += 1;
     state.token = '';
     clearStoredSession();
+    // Cancel any in-flight queue flush, but keep the offline queue itself.
+    state.offline.seq += 1;
+    state.offline.flushing = false;
+    state.offline.error = null;
     closeModal({ force: true, restoreFocus: false });
     abortActiveRecording();
     resetDataState();
@@ -787,6 +897,7 @@
     state.notes = emptyNotes();
     state.search = emptySearch();
     state.tasks = emptyTasks();
+    state.ask = emptyAsk();
     els.searchInput.value = '';
     updateSearchClear();
     els.searchInput.blur();
@@ -795,6 +906,9 @@
     els.searchResults.innerHTML = '';
     els.notesRegion.innerHTML = '';
     els.tasksRegion.innerHTML = '';
+    els.askInput.value = '';
+    renderAsk();
+    updateAskControls();
   }
 
   // ── Views / navigation ─────────────────────────────────────
@@ -927,9 +1041,11 @@
     const badge = taskBadge(task, now);
     const done = badge.state === 'done';
     const icon = taskTypeIconName(task, done);
+    const repeat = repeatBadgeHtml(task.recurrence);
     return `<div class="task-mini${done ? ' is-done' : ''}">
       <span class="task-mini-ico" aria-hidden="true">${svgIcon(icon)}</span>
       <span class="task-mini-title">${esc(task.title)}</span>
+      ${repeat}
       <span class="task-mini-due is-${badge.state}"${task.original_time ? ` title="${esc(`Said: ${task.original_time}`)}"` : ''}>${esc(badge.text)}</span>
     </div>`;
   }
@@ -1203,13 +1319,13 @@
   }
 
   // ── Reminders ──────────────────────────────────────────────
-  async function loadTasks() {
+  async function loadTasks({ keepError = false } = {}) {
     if (!state.token) return;
     const epoch = state.epoch;
     const seq = ++state.tasks.seq;
     state.tasks.loading = true;
     state.tasks.error = null;
-    state.tasks.actionError = null;
+    if (!keepError) state.tasks.actionError = null;
     renderTasks();
     try {
       const data = await apiJson(`/api/tasks?status=open&limit=${TASKS_LIMIT}`);
@@ -1235,10 +1351,18 @@
     const badge = taskBadge(task, now);
     const noteTitle = task.note_title || 'Untitled note';
     const noteSummary = task.note_summary || '';
+    const review = bucket === 'review';
+    const original = asText(task.original_time).trim();
+    const repeat = repeatBadgeHtml(task.recurrence);
+    const showConfidence = review || Number(task.confidence) < REVIEW_CONFIDENCE;
+    const confidenceHtml = showConfidence ? confidencePillHtml(task.confidence) : '';
+    const reviewOriginal = review
+      ? `<span class="task-original">${original ? `Heard: “${esc(original)}”` : 'No original wording recorded'}</span>`
+      : '';
     const openAttrs = noteId
       ? `data-action="open-note" data-note-id="${esc(noteId)}" aria-label="Open note: ${esc(noteTitle)}"`
       : `aria-label="${esc(noteTitle)}" disabled`;
-    return `<div class="card task-card bucket-${bucket}">
+    return `<div class="card task-card bucket-${bucket}${review ? ' is-review' : ''}">
       <button type="button" class="task-open" ${openAttrs}>
         <span class="task-card-top">
           <span class="task-type type-${esc(task.type)}" aria-hidden="true">${svgIcon(taskTypeIconName(task, false))}</span>
@@ -1246,14 +1370,22 @@
         </span>
         <span class="task-card-meta">
           <span class="due-pill due-${badge.state}">${svgIcon(badge.state === 'done' ? 'checkCircle' : 'clock', 'ico-xs')} ${esc(badge.text)}</span>
+          ${repeat}
+          ${confidenceHtml}
           <span class="task-note-ref">${svgIcon('note', 'ico-xs')}<span>${esc(noteTitle)}</span></span>
         </span>
+        ${reviewOriginal}
         ${noteSummary ? `<span class="task-note-summary">${esc(noteSummary)}</span>` : ''}
       </button>
-      <button type="button" class="btn-done" data-action="done-task" data-task-id="${esc(id)}" data-note-id="${esc(noteId)}" aria-label="Mark “${esc(task.title)}” as done" title="Mark as done"${busy ? ' disabled' : ''}>
-        ${busy ? '<span class="spinner spinner-sm" aria-hidden="true"></span>' : svgIcon('check', 'ico-xs')}
-        <span>${busy ? 'Saving…' : 'Done'}</span>
-      </button>
+      <div class="task-side">
+        ${review
+          ? `<button type="button" class="btn-looks-right" data-action="confirm-task" data-task-id="${esc(id)}" data-note-id="${esc(noteId)}" aria-label="Looks right: confirm the date for “${esc(task.title)}”" title="Looks right — keep this date"${busy ? ' disabled' : ''}>${busy ? '<span class="spinner spinner-sm" aria-hidden="true"></span>' : svgIcon('check', 'ico-xs')}<span>Looks right</span></button>`
+          : ''}
+        ${snoozeMenuHtml(task, { busy })}
+        ${review
+          ? ''
+          : `<button type="button" class="btn-done" data-action="done-task" data-task-id="${esc(id)}" data-note-id="${esc(noteId)}" aria-label="Mark “${esc(task.title)}” as done" title="Mark as done"${busy ? ' disabled' : ''}>${busy ? '<span class="spinner spinner-sm" aria-hidden="true"></span>' : svgIcon('check', 'ico-xs')}<span>${busy ? 'Saving…' : 'Done'}</span></button>`}
+      </div>
     </div>`;
   }
 
@@ -1277,8 +1409,18 @@
       if (st.loading && st.items.length > 0) {
         html += '<p class="refreshing refreshing-top"><span class="spinner spinner-sm" aria-hidden="true"></span>Refreshing…</p>';
       }
-      const groups = groupOpenTasks(st.items, now);
+      // Low-confidence dated tasks go to "Needs review" and are excluded from
+      // the regular Overdue/Today/Later buckets to avoid duplicates.
+      const reviewTasks = [];
+      const regularTasks = [];
+      for (const task of st.items) {
+        if (!task || task.status === 'done') continue;
+        if (isNeedsReview(task)) reviewTasks.push(task);
+        else regularTasks.push(task);
+      }
+      const groups = groupOpenTasks(regularTasks, now);
       const sections = [
+        { key: 'review', title: 'Needs review', tasks: reviewTasks, hint: 'Check the original wording and date, then confirm the ones that look right.' },
         { key: 'overdue', title: 'Overdue', tasks: groups.overdue },
         { key: 'today', title: 'Today', tasks: groups.today },
         { key: 'later', title: 'Later', tasks: groups.later },
@@ -1288,6 +1430,7 @@
         if (!section.tasks.length) continue;
         any = true;
         html += `<h3 class="sect sect-${section.key}"><span class="sect-dot" aria-hidden="true"></span>${section.title}<span class="count">${section.tasks.length}</span></h3>`;
+        if (section.hint) html += `<p class="review-hint">${esc(section.hint)}</p>`;
         html += section.tasks.map((task) => taskCardHtml(task, section.key, now, st.busyIds)).join('');
       }
       if (!any) {
@@ -1320,18 +1463,29 @@
     state.tasks.busyIds.add(id);
     renderTasks();
     try {
-      await setTaskStatus(task.id, 'done');
+      const result = await setTaskStatus(task.id, 'done');
       if (epoch !== state.epoch) return;
       state.tasks.busyIds.delete(id);
       state.tasks.items = state.tasks.items.filter((t) => asId(t.id) !== id);
+      let nextTask = result && result.nextTask ? result.nextTask : null;
+      if (nextTask) {
+        // The next occurrence is a new open task; keep parent note metadata for the card.
+        nextTask = Object.assign({}, nextTask, {
+          note_id: nextTask.note_id == null ? task.note_id : nextTask.note_id,
+          note_title: nextTask.note_title || task.note_title,
+          note_summary: nextTask.note_summary || task.note_summary,
+        });
+        if (!state.tasks.items.some((t) => asId(t.id) === asId(nextTask.id))) state.tasks.items.push(nextTask);
+      }
       if (state.modal.open && state.modal.note) {
         const modalTask = state.modal.note.tasks.find((t) => asId(t.id) === id);
         if (modalTask) modalTask.status = 'done';
       }
       renderTasks();
-      showToast('Reminder done', 'success');
+      showToast(nextTask ? 'Reminder done — next occurrence scheduled' : 'Reminder done', 'success');
       focusFirstTaskSoon();
       refreshInboxAfterMutation();
+      if (nextTask) loadTasks();
     } catch (err) {
       if (epoch !== state.epoch) return;
       state.tasks.busyIds.delete(id);
@@ -1344,7 +1498,7 @@
         state.tasks.actionError = 'That reminder no longer exists — the list was refreshed.';
         renderTasks();
         refreshInboxAfterMutation();
-        loadTasks();
+        loadTasks({ keepError: true });
         return;
       }
       state.tasks.actionError = `Couldn’t mark the reminder done: ${err.message}`;
@@ -1352,17 +1506,103 @@
     }
   }
 
-  // ── Task status API (PATCH, with legacy /done fallback) ────
+  async function snoozeReminderTask(task, preset) {
+    const id = asId(task.id);
+    const payload = snoozePayload(preset);
+    if (!id || !payload || task.status === 'done' || state.tasks.busyIds.has(id)) return;
+    const epoch = state.epoch;
+    state.tasks.actionError = null;
+    state.tasks.busyIds.add(id);
+    renderTasks();
+    try {
+      const data = await apiJson(`/api/tasks/${encodeURIComponent(id)}/snooze`, { method: 'POST', body: payload });
+      if (epoch !== state.epoch) return;
+      state.tasks.busyIds.delete(id);
+      const updated = data && data.task ? normTask(data.task) : null;
+      if (updated) {
+        state.tasks.items = state.tasks.items.map((t) => (asId(t.id) === id ? mergeTaskFields(t, updated) : t));
+      }
+      renderTasks();
+      showToast(snoozeToastMessage(preset), 'success');
+      focusFirstTaskSoon();
+      refreshInboxAfterMutation();
+      loadTasks();
+    } catch (err) {
+      if (epoch !== state.epoch) return;
+      state.tasks.busyIds.delete(id);
+      if (err.isAuth) {
+        renderTasks();
+        return;
+      }
+      if (err.status === 404 || err.status === 409) {
+        state.tasks.actionError = err.status === 409
+          ? 'That task was already completed — the list was refreshed.'
+          : 'That task no longer exists — the list was refreshed.';
+        renderTasks();
+        refreshInboxAfterMutation();
+        loadTasks({ keepError: true });
+        return;
+      }
+      state.tasks.actionError = `Couldn’t snooze the reminder: ${err.message}`;
+      renderTasks();
+    }
+  }
+
+  async function confirmTask(task) {
+    const id = asId(task.id);
+    if (!id || state.tasks.busyIds.has(id)) return;
+    const epoch = state.epoch;
+    state.tasks.actionError = null;
+    state.tasks.busyIds.add(id);
+    renderTasks();
+    try {
+      const data = await apiJson(`/api/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: { confidence: 100 } });
+      if (epoch !== state.epoch) return;
+      state.tasks.busyIds.delete(id);
+      const updated = data && data.task ? normTask(data.task) : null;
+      if (updated) {
+        state.tasks.items = state.tasks.items.map((t) => (asId(t.id) === id ? mergeTaskFields(t, updated) : t));
+      } else {
+        state.tasks.items = state.tasks.items.map((t) => (asId(t.id) === id ? Object.assign({}, t, { confidence: 100 }) : t));
+      }
+      renderTasks();
+      showToast('Marked as right', 'success');
+      focusFirstTaskSoon();
+      refreshInboxAfterMutation();
+    } catch (err) {
+      if (epoch !== state.epoch) return;
+      state.tasks.busyIds.delete(id);
+      if (err.isAuth) {
+        renderTasks();
+        return;
+      }
+      if (err.status === 404) {
+        state.tasks.items = state.tasks.items.filter((t) => asId(t.id) !== id);
+        state.tasks.actionError = 'That task no longer exists — the list was refreshed.';
+        renderTasks();
+        refreshInboxAfterMutation();
+        loadTasks({ keepError: true });
+        return;
+      }
+      state.tasks.actionError = `Couldn’t confirm the task: ${err.message}`;
+      renderTasks();
+    }
+  }
+
+  // ── Task status API (PATCH; legacy /done fallback on 405) ──
   async function setTaskStatus(taskId, status) {
     const id = encodeURIComponent(asId(taskId));
     try {
       const data = await apiJson(`/api/tasks/${id}`, { method: 'PATCH', body: { status } });
-      return data && data.task ? normTask(data.task) : null;
+      return {
+        task: data && data.task ? normTask(data.task) : null,
+        nextTask: data && data.nextTask ? normTask(data.nextTask) : null,
+      };
     } catch (err) {
       if (err.status === 405 && status === 'done') {
         // Older backend without PATCH /api/tasks/{id}: done still works via the legacy route.
-        await apiJson(`/api/tasks/${id}/done`, { method: 'POST' });
-        return null;
+        const data = await apiJson(`/api/tasks/${id}/done`, { method: 'POST' });
+        return { task: null, nextTask: data && data.nextTask ? normTask(data.nextTask) : null };
       }
       throw err;
     }
@@ -1662,16 +1902,33 @@
     const busy = modal.taskBusy.has(id);
     const badge = taskBadge(task, now);
     const checkboxId = `nt-task-${id}`;
+    const recSelectId = `nt-rec-${id}`;
     const label = done ? `Reopen task: ${task.title}` : `Mark task done: ${task.title}`;
     const disabled = busy || Boolean(modal.busy);
+    const hasDue = Boolean(parseDate(task.due_utc));
+    const recurrence = task.recurrence || '';
+    const recDisabled = disabled || !hasDue;
+    const recOptions = RECURRENCE_OPTIONS.map(([value, text]) => `<option value="${value}"${value === recurrence ? ' selected' : ''}>${esc(text)}</option>`).join('');
+    const repeat = repeatBadgeHtml(recurrence);
     return `<li class="note-task${done ? ' is-done' : ''}">
       <input type="checkbox" class="task-check" id="${esc(checkboxId)}" data-toggle-task="${esc(id)}"${done ? ' checked' : ''}${disabled ? ' disabled' : ''} aria-label="${esc(label)}">
       <div class="note-task-body">
         <label class="note-task-title" for="${esc(checkboxId)}">${esc(task.title)}</label>
         <div class="note-task-meta">
           <span class="due-pill due-${badge.state}">${svgIcon(badge.state === 'done' ? 'checkCircle' : 'clock', 'ico-xs')} ${esc(badge.text)}</span>
+          ${repeat}
+          ${confidencePillHtml(task.confidence)}
           <span class="task-type-label">${esc(TASK_TYPE_LABELS[task.type] || 'To-do')}</span>
           ${task.original_time ? `<span class="task-said" title="Original wording">“${esc(task.original_time)}”</span>` : ''}
+        </div>
+        <div class="note-task-controls">
+          <label class="rec-label" for="${esc(recSelectId)}" title="${hasDue ? 'Repeat this task' : 'Add a due date to repeat this task'}">Repeat</label>
+          <span class="select-wrap select-wrap-sm">
+            <select id="${esc(recSelectId)}" class="select select-sm" data-recurrence-task="${esc(id)}" aria-label="${esc(`Repeat for: ${task.title}`)}"${recDisabled ? ' disabled' : ''}>${recOptions}</select>
+            ${svgIcon('chevronDown', 'select-chevron')}
+          </span>
+          ${!hasDue ? '<span class="rec-hint">Needs a due date</span>' : ''}
+          ${!done ? snoozeMenuHtml(task, { busy: disabled, inline: true }) : ''}
         </div>
       </div>
     </li>`;
@@ -1881,22 +2138,127 @@
     if (checkbox) checkbox.disabled = true;
     setNoteBanner(null, '');
     try {
-      const updated = await setTaskStatus(task.id, targetStatus);
+      const result = await setTaskStatus(task.id, targetStatus);
       if (!(state.modal.open && state.modal === modal)) return;
+      const updated = result ? result.task : null;
+      const nextTask = result ? result.nextTask : null;
       const current = modal.note.tasks.find((t) => idsEqual(t.id, taskId));
       if (current) {
-        if (updated) Object.assign(current, updated, { note_id: updated.note_id == null ? current.note_id : updated.note_id });
-        else current.status = targetStatus;
+        if (updated) {
+          Object.assign(current, updated, {
+            note_id: updated.note_id == null ? current.note_id : updated.note_id,
+            note_title: updated.note_title || current.note_title,
+            note_summary: updated.note_summary || current.note_summary,
+          });
+        } else {
+          current.status = targetStatus;
+        }
+      }
+      let addedNext = false;
+      if (targetStatus === 'done' && nextTask) {
+        const next = mergeTaskFields(current || {}, nextTask);
+        if (!modal.note.tasks.some((t) => idsEqual(t.id, next.id))) {
+          modal.note.tasks.push(next);
+          addedNext = true;
+        }
       }
       modal.taskBusy.delete(id);
       renderNoteTasks();
-      showToast(targetStatus === 'done' ? 'Task marked done' : 'Task reopened', 'success');
+      const doneMessage = addedNext ? 'Task done — next occurrence scheduled' : 'Task marked done';
+      showToast(targetStatus === 'done' ? doneMessage : 'Task reopened', 'success');
       refreshAfterMutation();
     } catch (err) {
       if (!(state.modal.open && state.modal === modal)) return;
       modal.taskBusy.delete(id);
       if (!err.isAuth) {
         modal.banner = { type: 'error', text: `Couldn’t update the task: ${err.message}` };
+        renderNoteBanner();
+      }
+      renderNoteTasks();
+    }
+  }
+
+  async function snoozeModalTask(taskId, preset) {
+    const modal = state.modal;
+    if (!modal.open || !modal.note || modal.busy || modal.taskBusy.size > 0) return;
+    const task = modal.note.tasks.find((t) => idsEqual(t.id, taskId));
+    const payload = snoozePayload(preset);
+    if (!task || task.status === 'done' || !payload) return;
+    const id = asId(task.id);
+    modal.taskBusy.add(id);
+    setNoteBanner(null, '');
+    renderNoteTasks();
+    try {
+      const data = await apiJson(`/api/tasks/${encodeURIComponent(id)}/snooze`, { method: 'POST', body: payload });
+      if (!(state.modal.open && state.modal === modal)) return;
+      const updated = data && data.task ? normTask(data.task) : null;
+      const current = modal.note.tasks.find((t) => idsEqual(t.id, taskId));
+      if (current && updated) Object.assign(current, mergeTaskFields(current, updated));
+      modal.taskBusy.delete(id);
+      renderNoteTasks();
+      showToast(snoozeToastMessage(preset), 'success');
+      refreshAfterMutation();
+    } catch (err) {
+      if (!(state.modal.open && state.modal === modal)) return;
+      modal.taskBusy.delete(id);
+      if (!err.isAuth) {
+        modal.banner = {
+          type: 'error',
+          text: err.status === 409
+            ? 'That task was already completed — reopen the note to see the latest.'
+            : `Couldn’t snooze the task: ${err.message}`,
+        };
+        renderNoteBanner();
+      }
+      renderNoteTasks();
+    }
+  }
+
+  async function updateModalTaskRecurrence(taskId, value) {
+    const modal = state.modal;
+    if (!modal.open || !modal.note || modal.busy || modal.taskBusy.size > 0) {
+      renderNoteTasks();
+      return;
+    }
+    const task = modal.note.tasks.find((t) => idsEqual(t.id, taskId));
+    if (!task) {
+      renderNoteTasks();
+      return;
+    }
+    const next = value === 'none' ? '' : asText(value).toLowerCase();
+    if (next !== '' && !RECURRENCES.includes(next)) {
+      renderNoteTasks();
+      return;
+    }
+    if (next === (task.recurrence || '')) {
+      renderNoteTasks();
+      return;
+    }
+    if (next && !parseDate(task.due_utc)) {
+      // The select is disabled in this case; never PATCH an invalid combination.
+      renderNoteTasks();
+      return;
+    }
+    const id = asId(task.id);
+    modal.taskBusy.add(id);
+    setNoteBanner(null, '');
+    renderNoteTasks();
+    try {
+      const data = await apiJson(`/api/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: { recurrence: next } });
+      if (!(state.modal.open && state.modal === modal)) return;
+      const updated = data && data.task ? normTask(data.task) : null;
+      const current = modal.note.tasks.find((t) => idsEqual(t.id, taskId));
+      if (current && updated) Object.assign(current, mergeTaskFields(current, updated));
+      else if (current) current.recurrence = next;
+      modal.taskBusy.delete(id);
+      renderNoteTasks();
+      showToast(next ? `Repeats ${recurrenceLabel(next).toLowerCase()}` : 'Recurrence cleared', 'success');
+      refreshAfterMutation();
+    } catch (err) {
+      if (!(state.modal.open && state.modal === modal)) return;
+      modal.taskBusy.delete(id);
+      if (!err.isAuth) {
+        modal.banner = { type: 'error', text: `Couldn’t update recurrence: ${err.message}` };
         renderNoteBanner();
       }
       renderNoteTasks();
@@ -2295,16 +2657,22 @@
       els.quickTextStatus.className = 'inline-status';
       els.quickTextStatus.hidden = true;
     }
-    if (t.saved) {
+    if (t.saved && t.saved.offline) {
+      els.quickTextResult.className = 'quick-result is-offline';
+      els.quickTextResult.innerHTML = `<span class="result-line">${svgIcon('cloudOff', 'ico-sm')}Saved offline — it will sync automatically when you’re back online.</span>`;
+      els.quickTextResult.hidden = false;
+    } else if (t.saved) {
       const kind = kindLabel(t.saved.kind);
       const title = t.saved.title || 'Untitled';
       let html = `<span class="result-line">${svgIcon('checkCircle', 'ico-sm')}Saved as ${esc(kind)}: ${esc(title)}</span>`;
       if (t.saved.id != null) {
         html += `<button type="button" class="btn ghost btn-sm" data-action="view-text-note" data-note-id="${esc(asId(t.saved.id))}">View note</button>`;
       }
+      els.quickTextResult.className = 'quick-result';
       els.quickTextResult.innerHTML = html;
       els.quickTextResult.hidden = false;
     } else {
+      els.quickTextResult.className = 'quick-result';
       els.quickTextResult.innerHTML = '';
       els.quickTextResult.hidden = true;
     }
@@ -2333,6 +2701,14 @@
     // a changed draft is a new attempt with a fresh key.
     if (!t.pending || t.pending.text !== text) t.pending = { text, key: newIdempotencyKey() };
     const key = t.pending.key;
+
+    // Explicitly offline: queue the note locally without attempting a request.
+    if (navigator.onLine === false) {
+      state.offline.online = false;
+      queueOfflineQuickText(text, key);
+      return;
+    }
+
     t.busy = true;
     t.error = null;
     t.saved = null;
@@ -2352,6 +2728,12 @@
       refreshAfterMutation();
     } catch (err) {
       t.busy = false;
+      // Network failure (status 0): keep the note with the same idempotency key,
+      // clear the draft, and let the offline queue sync it when connectivity returns.
+      if (err.status === 0) {
+        queueOfflineQuickText(text, key);
+        return;
+      }
       t.error = err.isAuth
         ? 'Your session expired. Unlock, then save your note again.'
         : `Couldn’t save the note: ${err.message}`;
@@ -2359,8 +2741,485 @@
     }
   }
 
+  // ── Ask ────────────────────────────────────────────────────
+  function normalizeAskResult(raw) {
+    const data = raw && typeof raw === 'object' ? raw : {};
+    const seen = new Set();
+    const sources = [];
+    if (Array.isArray(data.sources)) {
+      for (const item of data.sources) {
+        if (!item || typeof item !== 'object') continue;
+        const id = asId(item.id);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        sources.push({
+          id: item.id,
+          title: asText(item.title) || 'Untitled note',
+          kind: asText(item.kind).toLowerCase(),
+          summary: asText(item.summary),
+        });
+      }
+    }
+    const sourceNoteIds = Array.isArray(data.sourceNoteIds)
+      ? data.sourceNoteIds.map(asId).filter((id) => id !== '')
+      : [];
+    const taskIds = Array.isArray(data.taskIds) ? data.taskIds.map(asId).filter((id) => id !== '') : [];
+    const answers = asText(data.answer);
+    return {
+      answer: answers.trim() ? answers : 'I couldn’t find anything about that in your notes.',
+      action: asText(data.action) || 'none',
+      taskIds,
+      found: Boolean(data.found),
+      sourceNoteIds,
+      sources,
+    };
+  }
+
+  function askErrorMessage(err) {
+    if (err.status === 0) return 'Can’t reach the server. Check your connection and try again.';
+    if (err.status === 429) {
+      const wait = err.retryAfter != null && err.retryAfter > 0
+        ? ` Try again in ${formatWait(err.retryAfter)}.`
+        : ' Try again shortly.';
+      return `Too many questions right now.${wait}`;
+    }
+    if (err.status === 422) return `That question couldn’t be sent: ${err.message}`;
+    if (err.status === 502 || err.status === 503) return `The assistant is unavailable right now: ${err.message}`;
+    return `Couldn’t get an answer: ${err.message}`;
+  }
+
+  function askActionNote(result) {
+    if (!result || !result.taskIds.length) return '';
+    const labels = {
+      complete_task: 'complete a task',
+      complete_today: 'complete today’s tasks',
+      complete_all: 'complete the matching tasks',
+    };
+    const label = labels[result.action];
+    if (!label) return '';
+    const count = result.taskIds.length;
+    return `<p class="answer-action-note">${svgIcon('sparkles', 'ico-xs')}The assistant suggested to ${esc(label)} (${count} task${count === 1 ? '' : 's'}), but nothing was changed automatically. Open the note to mark ${count === 1 ? 'it' : 'them'} done.</p>`;
+  }
+
+  function askSourcesHtml(result) {
+    const seen = new Set();
+    const items = [];
+    for (const source of result.sources) {
+      const id = asId(source.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      items.push({ id, title: source.title || 'Untitled note', kind: source.kind, summary: source.summary });
+    }
+    for (const rawId of result.sourceNoteIds) {
+      const id = asId(rawId);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      items.push({ id, title: `Note #${id}`, kind: '', summary: '' });
+    }
+    if (!items.length) return '';
+    const cards = items.map((item, index) => `<button type="button" class="source-card" data-action="open-note" data-note-id="${esc(item.id)}" aria-label="Open source note: ${esc(item.title)}">
+        <span class="source-num" aria-hidden="true">${index + 1}</span>
+        <span class="source-body">
+          <span class="source-head">
+            ${item.kind ? `<span class="badge ${kindClass(item.kind)}">${esc(kindLabel(item.kind))}</span>` : ''}
+            <span class="source-title">${esc(item.title)}</span>
+          </span>
+          ${item.summary ? `<span class="source-summary">${esc(item.summary)}</span>` : ''}
+        </span>
+        ${svgIcon('chevronRight', 'source-arrow')}
+      </button>`).join('');
+    return `<div class="answer-sources">
+      <h3 class="note-section-title">Sources <span class="count">${items.length}</span></h3>
+      <div class="source-list">${cards}</div>
+    </div>`;
+  }
+
+  function askEmptyHtml() {
+    const examples = [
+      'What reminders do I have this week?',
+      'What did I decide about the project?',
+      'Who did I mention in my notes?',
+    ];
+    return `<div class="state-block ask-empty">
+      <div class="state-icon" aria-hidden="true">${svgIcon('sparkles', 'ico-lg')}</div>
+      <h3 class="state-title">Ask your notes</h3>
+      <p class="state-text">Ask a question in plain language. Answers are grounded in your notes and tasks, with citations you can open.</p>
+      <div class="ask-examples">
+        ${examples.map((question) => `<button type="button" class="ask-example" data-action="ask-example" data-question="${esc(question)}">${esc(question)}</button>`).join('')}
+      </div>
+    </div>`;
+  }
+
+  function renderAsk() {
+    if (!els.askResult) return;
+    const ask = state.ask;
+    let html = '';
+    if (ask.loading) {
+      html = loadingBlockHtml('Looking through your notes…');
+    } else if (ask.error) {
+      html = errorBlockHtml({
+        title: 'Couldn’t get an answer',
+        message: ask.error,
+        retryAction: 'ask-retry',
+        retryLabel: 'Try again',
+        secondaryAction: 'ask-clear',
+        secondaryLabel: 'Clear question',
+      });
+    } else if (ask.result) {
+      const result = ask.result;
+      const sourcesHtml = askSourcesHtml(result);
+      const actionNote = askActionNote(result);
+      html = `<div class="card answer-card">
+        <div class="answer-head">
+          <span class="answer-badge ${result.found ? 'is-found' : 'is-none'}">${result.found ? 'Found in your notes' : 'Not found in your notes'}</span>
+          ${result.sources.length ? `<span class="answer-count">${result.sources.length} source${result.sources.length === 1 ? '' : 's'}</span>` : ''}
+        </div>
+        <div class="answer-text">${esc(result.answer)}</div>
+        <p class="answer-asked">You asked: <span>“${esc(ask.question)}”</span></p>
+        ${actionNote}
+        ${sourcesHtml}
+        ${!sourcesHtml && !result.found ? '<p class="answer-hint">Nothing in your notes matched this question. Try a different wording or a broader question.</p>' : ''}
+        ${!sourcesHtml && result.found ? '<p class="answer-hint">No source notes were cited for this answer.</p>' : ''}
+      </div>`;
+    } else {
+      html = askEmptyHtml();
+    }
+    els.askResult.innerHTML = html;
+  }
+
+  function updateAskControls() {
+    if (!els.askBtn || !els.askInput) return;
+    const length = els.askInput.value.length;
+    els.askCount.textContent = `${length} / 1000`;
+    els.askBtn.disabled = state.ask.loading || !els.askInput.value.trim();
+    els.askBtn.textContent = state.ask.loading ? 'Asking…' : 'Ask';
+  }
+
+  function handleAskInput() {
+    updateAskControls();
+  }
+
+  async function handleAskSubmit(event) {
+    if (event) event.preventDefault();
+    const ask = state.ask;
+    if (ask.loading) return;
+    const question = els.askInput.value.trim();
+    if (!question) {
+      ask.error = 'Type a question first.';
+      ask.result = null;
+      ask.question = '';
+      renderAsk();
+      updateAskControls();
+      els.askInput.focus();
+      return;
+    }
+    if (question.length > 1000) {
+      ask.error = 'That question is too long. Keep it under 1,000 characters.';
+      ask.result = null;
+      renderAsk();
+      updateAskControls();
+      return;
+    }
+    if (!state.token) return;
+    const epoch = state.epoch;
+    const seq = ++ask.seq;
+    ask.loading = true;
+    ask.error = null;
+    ask.result = null;
+    ask.question = question;
+    renderAsk();
+    updateAskControls();
+    try {
+      const data = await apiJson('/api/ask', { method: 'POST', body: { question } });
+      if (epoch !== state.epoch || seq !== state.ask.seq) return;
+      state.ask.result = normalizeAskResult(data);
+      state.ask.question = question;
+      state.ask.loading = false;
+      state.ask.error = null;
+    } catch (err) {
+      if (epoch !== state.epoch || seq !== state.ask.seq) return;
+      state.ask.loading = false;
+      if (!err.isAuth) {
+        state.ask.error = askErrorMessage(err);
+        state.ask.result = null;
+      }
+    } finally {
+      if (epoch === state.epoch && seq === state.ask.seq) {
+        state.ask.loading = false;
+        renderAsk();
+        updateAskControls();
+      }
+    }
+  }
+
+  function retryAsk() {
+    if (state.ask.loading) return;
+    if (!els.askInput.value.trim() && state.ask.question) els.askInput.value = state.ask.question;
+    handleAskSubmit();
+  }
+
+  function clearAsk() {
+    state.ask = emptyAsk();
+    els.askInput.value = '';
+    updateAskControls();
+    renderAsk();
+    try { els.askInput.focus(); } catch (err) { /* ignore */ }
+  }
+
+  // ── Offline quick-text queue ───────────────────────────────
+  function readOfflineQueue() {
+    try {
+      const raw = window.localStorage.getItem(OFFLINE_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const out = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const key = asText(item.key).trim();
+        const text = asText(item.text);
+        if (!key || !text.trim()) continue;
+        if (out.some((existing) => existing.key === key)) continue;
+        out.push({ key, text, created_at: asText(item.created_at) || new Date().toISOString() });
+      }
+      return out;
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function writeOfflineQueue(queue) {
+    try {
+      window.localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+    } catch (err) {
+      // Storage blocked/full: keep the in-memory queue for this tab.
+    }
+  }
+
+  function enqueueOfflineText(text, key) {
+    const queue = readOfflineQueue().filter((item) => item.key !== key);
+    queue.push({ key, text, created_at: new Date().toISOString() });
+    writeOfflineQueue(queue);
+    state.offline.queue = queue;
+    state.offline.error = null;
+    renderOfflineBanner();
+  }
+
+  function queueOfflineQuickText(text, key) {
+    const t = state.text;
+    enqueueOfflineText(text, key);
+    t.busy = false;
+    t.pending = null;
+    t.error = null;
+    t.saved = { offline: true, text };
+    els.quickText.value = '';
+    renderQuickText();
+    renderOfflineBanner();
+  }
+
+  function renderOfflineBanner() {
+    const banner = els.offlineBanner;
+    if (!banner) return;
+    const off = state.offline;
+    const count = off.queue.length;
+    if (off.online && count === 0) {
+      banner.hidden = true;
+      banner.innerHTML = '';
+      banner.className = 'offline-banner';
+      return;
+    }
+    let cls = 'offline-banner';
+    let text = '';
+    let action = '';
+    if (!off.online) {
+      cls += ' is-offline';
+      text = count > 0
+        ? `You’re offline. ${count} queued note${count === 1 ? '' : 's'} will sync automatically when you’re back online.`
+        : 'You’re offline. New quick notes will be saved on this device and synced when you’re back online.';
+    } else if (off.flushing) {
+      cls += ' is-syncing';
+      text = `Syncing ${count} queued note${count === 1 ? '' : 's'}…`;
+    } else {
+      cls += ' is-pending';
+      text = `${count} queued note${count === 1 ? '' : 's'} waiting to sync.`;
+      if (off.error) text += ` Last attempt failed: ${off.error}.`;
+      if (state.token) action = '<button type="button" class="btn btn-xs ghost" data-action="sync-offline">Sync now</button>';
+    }
+    const icon = off.online && off.flushing
+      ? '<span class="spinner spinner-sm" aria-hidden="true"></span>'
+      : svgIcon(off.online ? 'refresh' : 'wifiOff');
+    banner.className = cls;
+    banner.innerHTML = `<span class="offline-banner-ico" aria-hidden="true">${icon}</span><span class="offline-banner-text">${esc(text)}</span>${action}`;
+    banner.hidden = false;
+  }
+
+  async function flushOfflineQueue() {
+    const off = state.offline;
+    if (off.flushing) return;
+    if (!state.token) return;
+    if (navigator.onLine === false) {
+      off.online = false;
+      renderOfflineBanner();
+      return;
+    }
+    off.online = true;
+    let queue = readOfflineQueue();
+    off.queue = queue.slice();
+    if (!queue.length) {
+      off.error = null;
+      renderOfflineBanner();
+      return;
+    }
+    const epoch = state.epoch;
+    const seq = ++off.seq;
+    off.flushing = true;
+    off.error = null;
+    renderOfflineBanner();
+    let synced = 0;
+    let dropped = 0;
+    let stopped = false;
+    while (queue.length) {
+      if (epoch !== state.epoch || seq !== off.seq) { stopped = true; break; }
+      const item = queue[0];
+      try {
+        await apiJson('/api/notes/text', { method: 'POST', body: { text: item.text }, idempotencyKey: item.key });
+        synced += 1;
+        queue.shift();
+        writeOfflineQueue(queue);
+        state.offline.queue = queue.slice();
+        renderOfflineBanner();
+      } catch (err) {
+        if (epoch !== state.epoch || seq !== off.seq || err.isAuth) { stopped = true; break; }
+        if (err.status === 0) {
+          off.error = 'No connection';
+          stopped = true;
+          break;
+        }
+        if (err.status === 429) {
+          off.error = err.retryAfter ? `Rate limited — try again in ${formatWait(err.retryAfter)}` : 'Rate limited';
+          stopped = true;
+          break;
+        }
+        if (err.status >= 400 && err.status < 500) {
+          // Permanent client error: drop this item so it cannot block the queue forever.
+          dropped += 1;
+          queue.shift();
+          writeOfflineQueue(queue);
+          state.offline.queue = queue.slice();
+          renderOfflineBanner();
+        } else {
+          off.error = err.message || 'Server unavailable';
+          stopped = true;
+          break;
+        }
+      }
+    }
+    if (seq === off.seq) off.flushing = false;
+    renderOfflineBanner();
+    if (synced > 0) {
+      if (state.text.saved && state.text.saved.offline) {
+        state.text.saved = null;
+        renderQuickText();
+      }
+      showToast(synced === 1 ? 'Synced 1 queued note' : `Synced ${synced} queued notes`, 'success');
+      refreshAfterMutation();
+    }
+    if (dropped > 0) {
+      showToast(dropped === 1 ? 'Dropped 1 queued note the server rejected' : `Dropped ${dropped} queued notes the server rejected`, 'error');
+    }
+    if (stopped && off.error) renderOfflineBanner();
+  }
+
+  function handleOnline() {
+    state.offline.online = true;
+    state.offline.error = null;
+    renderOfflineBanner();
+    if (state.token) flushOfflineQueue();
+  }
+
+  function handleOffline() {
+    state.offline.online = false;
+    state.offline.error = null;
+    renderOfflineBanner();
+  }
+
+  // ── Share target + service worker ──────────────────────────
+  function composeShareText(title, text, url) {
+    const t = asText(title).trim();
+    const x = asText(text).trim();
+    const u = asText(url).trim();
+    const parts = [];
+    if (t && !(x && x.includes(t))) parts.push(t);
+    if (x) parts.push(x);
+    if (u && !parts.some((part) => part.includes(u))) parts.push(u);
+    return parts.join('\n').trim().slice(0, 20000);
+  }
+
+  function readShareIntent() {
+    const path = asText(window.location.pathname);
+    if (path !== '/share' && path !== '/share/') return null;
+    let params = null;
+    try { params = new URLSearchParams(window.location.search || ''); } catch (err) { params = null; }
+    const title = params ? asText(params.get('title')) : '';
+    const text = params ? asText(params.get('text')) : '';
+    const url = params ? asText(params.get('url')) : '';
+    // Strip the share path + query immediately so a refresh doesn't re-prefill.
+    try { window.history.replaceState({}, '', '/'); } catch (err) { /* ignore */ }
+    return { text: composeShareText(title, text, url) };
+  }
+
+  function prefillSharedText(text) {
+    if (!text) return;
+    state.shareDraftPending = true;
+    els.quickText.value = text.slice(0, 20000);
+    state.text.busy = false;
+    state.text.pending = null;
+    state.text.error = null;
+    state.text.saved = null;
+    renderQuickText();
+  }
+
+  function revealSharedDraft() {
+    if (!state.shareDraftPending) return;
+    state.shareDraftPending = false;
+    window.requestAnimationFrame(() => {
+      if (state.gateOpen || state.view !== 'record') return;
+      try {
+        const card = els.quickText.closest('.card');
+        if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'center' });
+      } catch (err) { /* ignore */ }
+      try { els.quickText.focus({ preventScroll: true }); } catch (err) {
+        try { els.quickText.focus(); } catch (err2) { /* ignore */ }
+      }
+    });
+  }
+
+  function registerServiceWorker() {
+    try {
+      if (!('serviceWorker' in navigator)) return;
+      const register = () => {
+        try {
+          const pending = navigator.serviceWorker.register('/sw.js');
+          if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch (err) {
+          // Registration unsupported / blocked: the app still works online.
+        }
+      };
+      if (document.readyState === 'complete') register();
+      else window.addEventListener('load', register, { once: true });
+    } catch (err) {
+      // ignore
+    }
+  }
+
   // ── Event handlers ─────────────────────────────────────────
   function handleDocumentClick(event) {
+    // Close any open snooze menus when clicking elsewhere (the clicked menu stays
+    // open long enough for its option's data-action to fire).
+    const snoozeEl = closestFromEvent(event, '.snooze');
+    document.querySelectorAll('details.snooze[open]').forEach((node) => {
+      if (node !== snoozeEl) node.open = false;
+    });
     const target = closestFromEvent(event, '[data-action]');
     if (!target) return;
     const action = target.dataset.action;
@@ -2403,6 +3262,38 @@
         else if (state.token) loadTasks();
         break;
       }
+      case 'confirm-task': {
+        const task = state.tasks.items.find((t) => idsEqual(t.id, target.dataset.taskId));
+        if (task) confirmTask(task);
+        else if (state.token) loadTasks();
+        break;
+      }
+      case 'snooze-task': {
+        const taskId = target.dataset.taskId;
+        const preset = target.dataset.preset;
+        if (state.modal.open) {
+          snoozeModalTask(taskId, preset);
+        } else {
+          const task = state.tasks.items.find((t) => idsEqual(t.id, taskId));
+          if (task) snoozeReminderTask(task, preset);
+          else if (state.token) loadTasks();
+        }
+        break;
+      }
+      case 'sync-offline':
+        flushOfflineQueue();
+        break;
+      case 'ask-retry':
+        retryAsk();
+        break;
+      case 'ask-clear':
+        clearAsk();
+        break;
+      case 'ask-example':
+        els.askInput.value = target.dataset.question || '';
+        updateAskControls();
+        try { els.askInput.focus(); } catch (err) { /* ignore */ }
+        break;
       case 'go-record':
         setView('record', { refresh: false, scroll: true });
         focusRecordSoon();
@@ -2438,6 +3329,12 @@
     const modal = state.modal;
 
     if (event.key === 'Escape') {
+      const openSnooze = document.querySelector('details.snooze[open]');
+      if (openSnooze) {
+        event.preventDefault();
+        openSnooze.open = false;
+        return;
+      }
       if (modal.open) {
         if (!modal.busy) {
           event.preventDefault();
@@ -2500,6 +3397,18 @@
       }
     });
 
+    els.askForm.addEventListener('submit', handleAskSubmit);
+    els.askInput.addEventListener('input', handleAskInput);
+    els.askInput.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        handleAskSubmit();
+      }
+    });
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
     document.addEventListener('click', handleDocumentClick);
     document.addEventListener('keydown', handleDocumentKeydown);
 
@@ -2518,6 +3427,11 @@
         toggleModalTask(toggle.dataset.toggleTask, toggle);
         return;
       }
+      const recSelect = closestFromEvent(event, 'select[data-recurrence-task]');
+      if (recSelect) {
+        updateModalTaskRecurrence(recSelect.dataset.recurrenceTask, recSelect.value);
+        return;
+      }
       if (closestFromEvent(event, '#noteForm')) markModalDirty();
     });
   }
@@ -2529,7 +3443,20 @@
     renderRecord();
     renderQuickText();
 
-    const initialView = viewFromHash();
+    // Restore offline state/queue before the first paint.
+    state.offline.online = navigator.onLine !== false;
+    state.offline.queue = readOfflineQueue();
+    state.offline.error = null;
+    renderOfflineBanner();
+
+    renderAsk();
+    updateAskControls();
+    registerServiceWorker();
+
+    // Share target: /share?title=...&text=...&url=... → Record quick text.
+    const share = readShareIntent();
+    const initialView = share && share.text ? 'record' : viewFromHash();
+    if (share && share.text) prefillSharedText(share.text);
     state.view = initialView;
     applyViewUI(initialView);
 
@@ -2540,6 +3467,8 @@
       els.gate.hidden = true;
       updateInert();
       refreshCurrentView();
+      flushOfflineQueue();
+      if (state.shareDraftPending) revealSharedDraft();
     } else {
       showGate({
         message: session.expired ? 'Your session expired. Enter your password to continue.' : '',
