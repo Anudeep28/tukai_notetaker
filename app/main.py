@@ -2,9 +2,14 @@
    1. /v1/*  OpenAI-compatible endpoints the Pala firmware calls (shim)
    2. /api/* endpoints the webapp calls
 """
+from __future__ import annotations
+
+import hmac
+import hashlib
 import json
 import logging
-import secrets
+import mimetypes
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -12,46 +17,82 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, db
+from . import ai, db, idempotency, ingest
 from .config import get_settings
+from .ratelimit import login_limiter
+from .schemas import LoginRequest, NoteUpdate, TaskUpdate, TextIngestRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("notetaker")
 
+_INITIAL_SETTINGS = get_settings()
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings = get_settings()
     await db.init_db()
-    from .scheduler import start_scheduler
+    sched = None
+    if settings.scheduler_enabled:
+        # Imported lazily so tests (and API-only deployments) can run without
+        # APScheduler installed.
+        from .scheduler import start_scheduler
 
-    sched = start_scheduler()
+        sched = start_scheduler()
     log.info("notetaker up")
     yield
-    sched.shutdown(wait=False)
+    if sched is not None:
+        sched.shutdown(wait=False)
 
 
-app = FastAPI(title="Notetaker", lifespan=lifespan)
+app = FastAPI(
+    title="Notetaker",
+    lifespan=lifespan,
+    docs_url="/docs" if _INITIAL_SETTINGS.enable_docs else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _INITIAL_SETTINGS.enable_docs else None,
+)
+
 
 # ─────────────────────────── auth ───────────────────────────
 
-def device_auth(request: Request) -> None:
-    """The Pala firmware sends `Authorization: Bearer <device-token>`.
-    We only check it is non-trivial; the real gate is that only the device
-    knows the token."""
-    s = get_settings()
+def _bearer(request: Request) -> str:
     auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    # firmware refuses keys shorter than 10 chars, so accept anything >= 10
-    if len(token) < 10:
-        raise HTTPException(401, {"error": {"message": "missing api key", "type": "auth"}})
-    if s.device_token and token != s.device_token:
-        log.warning("device token mismatch (got %s...)", token[:6])
-        raise HTTPException(401, {"error": {"message": "bad api key", "type": "auth"}})
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+
+def _auth_error(message: str) -> HTTPException:
+    return HTTPException(401, {"error": {"message": message, "type": "auth"}})
+
+
+def device_auth(request: Request) -> None:
+    """The Pala firmware sends `Authorization: Bearer <device-token>`."""
+    s = get_settings()
+    token = _bearer(request)
+    if not token:
+        raise _auth_error("missing api key")
+    if not s.device_token or not hmac.compare_digest(
+        token.encode("utf-8"), s.device_token.encode("utf-8")
+    ):
+        log.warning("device auth failed")
+        raise _auth_error("bad api key")
 
 
 WEB_TOKEN_TTL = 30 * 24 * 3600  # 30 days
@@ -60,9 +101,6 @@ WEB_TOKEN_TTL = 30 * 24 * 3600  # 30 days
 def _web_sig(exp: int) -> str:
     """HMAC over the expiry stamp, keyed with WEB_SECRET. The token IS the
     signature + expiry, so there is no server-side session store to lose."""
-    import hashlib
-    import hmac
-
     secret = get_settings().web_secret
     return hmac.new(secret.encode(), str(exp).encode(), hashlib.sha256).hexdigest()
 
@@ -75,23 +113,75 @@ def make_web_token() -> str:
 def web_auth(request: Request) -> None:
     """Gate for every /api/* endpoint EXCEPT /api/login. Without this the
     whole notes database is readable by anyone who finds the hostname."""
-    import hashlib
-    import hmac
+    s = get_settings()
+    token = _bearer(request)
 
-    jwt = get_settings().web_token
-    if jwt:
-        return  # explicit override token configured in .env
-    auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    # Fixed-token mode: ONLY the configured token is accepted. (Sprint 1 fix:
+    # earlier code returned immediately here, leaving /api/* open.)
+    if s.web_token:
+        if not token or not hmac.compare_digest(
+            token.encode("utf-8"), s.web_token.encode("utf-8")
+        ):
+            raise _auth_error("bad web token")
+        return
+
     exp_s, _, sig = token.partition(".")
     if not exp_s.isdigit() or not sig:
-        raise HTTPException(401, {"error": {"message": "missing web token",
-                                            "type": "auth"}})
-    if not hmac.compare_digest(sig, _web_sig(int(exp_s))):
-        raise HTTPException(401, {"error": {"message": "bad web token", "type": "auth"}})
+        raise _auth_error("missing web token")
+    if len(exp_s) > 20 or not hmac.compare_digest(sig, _web_sig(int(exp_s))):
+        raise _auth_error("bad web token")
     if int(exp_s) < int(time.time()):
-        raise HTTPException(401, {"error": {"message": "web token expired",
-                                            "type": "auth"}})
+        raise _auth_error("web token expired")
+
+
+def reset_login_rate_limit() -> None:
+    """Clear per-IP failed-login counters (tests / operational reset)."""
+    login_limiter.reset_all()
+
+
+# ───────────────────────── helpers ─────────────────────────
+
+def _http_error(
+    status: int, message: str, type_: str = "request", headers: dict[str, str] | None = None
+):
+    raise HTTPException(
+        status_code=status,
+        detail={"error": {"message": message, "type": type_}},
+        headers=headers,
+    )
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    """Read an upload with an explicit cap; returns 413 instead of buffering forever."""
+    s = get_settings()
+    data = await file.read(s.max_audio_upload_bytes + 1)
+    if len(data) > s.max_audio_upload_bytes:
+        _http_error(
+            413,
+            f"audio exceeds the {s.max_audio_upload_bytes}-byte upload limit",
+        )
+    return data
+
+
+def _audio_meta(file: UploadFile) -> tuple[str, str]:
+    filename = file.filename or "note.wav"
+    content_type = (file.content_type or "").strip().lower()
+    if not content_type or content_type == "application/octet-stream":
+        content_type = mimetypes.guess_type(filename)[0] or "audio/wav"
+    return filename, content_type
+
+
+def _source(value: str | None) -> str:
+    return ((value or "web").strip() or "web")[:32]
+
+
+def _iso_z(value: datetime | None) -> str | None:
+    """Format a timestamp as UTC Zulu for the device contract."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ─────────────────── OpenAI-compatible shim ───────────────────
@@ -119,18 +209,36 @@ def _responses_envelope(text: str) -> dict[str, Any]:
 
 
 @app.post("/v1/audio/transcriptions", dependencies=[Depends(device_auth)])
-async def transcriptions(file: UploadFile = File(...), model: str = Form(default="")):
-    audio = await file.read()
-    log.info("[stt] %s bytes=%d model=%s", file.filename, len(audio), model)
+async def transcriptions(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form(default=""),
+):
+    audio = await _read_upload(file)
+    filename, content_type = _audio_meta(file)
+    log.info(
+        "[stt] %s bytes=%d type=%s model=%s", filename, len(audio), content_type, model
+    )
     if not audio:
-        return JSONResponse({"text": ""})
+        return {"text": ""}
+
+    async def _do() -> dict[str, Any]:
+        text = await ai.transcribe(audio, filename, content_type=content_type)
+        log.info("[stt] -> %d chars", len(text))
+        return {"text": text}
+
     try:
-        text = await ai.transcribe(audio, file.filename or "note.wav")
-    except Exception as e:
+        return await idempotency.run(
+            request, "transcribe", idempotency.audio_hash(audio), _do
+        )
+    except HTTPException:
+        raise
+    except RuntimeError as e:
         log.exception("transcription failed")
-        raise HTTPException(502, {"error": {"message": str(e), "type": "upstream"}})
-    log.info("[stt] -> %d chars", len(text))
-    return {"text": text}
+        _http_error(502, str(e), "upstream")
+    except Exception:
+        log.exception("transcription failed")
+        _http_error(502, "transcription failed", "upstream")
 
 
 @app.post("/v1/responses", dependencies=[Depends(device_auth)])
@@ -165,32 +273,36 @@ async def responses(request: Request):
             action = await ai.answer_action(payload.get("instructions") or "", prompt)
         except Exception as e:
             log.exception("answer_action failed")
-            raise HTTPException(502, {"error": {"message": str(e), "type": "upstream"}})
+            _http_error(502, str(e), "upstream")
         log.info("[ask] answer=%d chars action=%s found=%s sources=%s",
                  len(action["answer"]), action["action"], action["found"], action["sourceNoteIds"])
         return _responses_envelope(json.dumps(action, ensure_ascii=False))
 
     transcript = _extract_transcript(prompt)
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def _do() -> dict[str, Any]:
+        try:
+            note_id, memory, embedded = await ingest.classify_and_store(
+                transcript, source="device", schema=schema
+            )
+        except Exception as e:
+            log.exception("classify failed")
+            _http_error(502, str(e) if str(e) else "classification failed", "upstream")
+        log.info(
+            "[responses] stored note #%d kind=%s tasks=%d embedded=%s",
+            note_id, memory.get("kind"), len(memory.get("tasks") or []), embedded,
+        )
+        return _responses_envelope(json.dumps(memory, ensure_ascii=False))
 
     try:
-        memory = await ai.classify(transcript, now_iso, get_settings().timezone)
+        return await idempotency.run(
+            request, "responses", idempotency.text_hash(transcript), _do
+        )
+    except HTTPException:
+        raise
     except Exception as e:
-        log.exception("classify failed")
-        raise HTTPException(502, {"error": {"message": str(e), "type": "upstream"}})
-
-    # if the device supplied a schema, drop unknown keys so its strict
-    # deserializer cannot reject us
-    if isinstance(schema, dict):
-        allowed = set((schema.get("properties") or {}).keys())
-        if allowed:
-            memory = {k: v for k, v in memory.items() if k in allowed}
-
-    note_id = await db.insert_note(transcript=transcript, memory=memory, source="device")
-    log.info("[responses] stored note #%d kind=%s tasks=%d",
-             note_id, memory.get("kind"), len(memory.get("tasks") or []))
-
-    return _responses_envelope(json.dumps(memory, ensure_ascii=False))
+        log.exception("responses failed")
+        _http_error(502, str(e) or "classification failed", "upstream")
 
 
 def _extract_transcript(prompt: str) -> str:
@@ -227,47 +339,210 @@ async def speech(request: Request):
     try:
         payload = await request.json()
     except Exception:
-        raise HTTPException(422, {"error": {"message": "invalid json", "type": "request"}})
+        _http_error(422, "invalid json")
     text = (payload.get("input") or "").strip()
     if not text:
-        raise HTTPException(422, {"error": {"message": "empty input", "type": "request"}})
+        _http_error(422, "empty input")
     want = (payload.get("response_format") or "pcm").lower()
     try:
         audio = await ai.speak(text, want)
     except Exception as e:
         log.exception("tts failed")
-        raise HTTPException(502, {"error": {"message": str(e), "type": "upstream"}})
+        _http_error(502, str(e), "upstream")
     media = "audio/pcm" if want == "pcm" else "audio/wav"
     log.info("[tts] %d chars -> %d bytes (%s)", len(text), len(audio), want)
     return Response(content=audio, media_type=media)
 
 
 # ─────────────────────── webapp API ───────────────────────
-# Every route below is gated by web_auth EXCEPT /api/login. Those endpoints
-# read/write the whole notes database, so an open port on a public hostname
-# means anyone who guesses the URL can read every transcript.
+# Every route below is gated by web_auth EXCEPT /api/login and the device
+# reminder channel. Those endpoints read/write the whole notes database.
 
 @app.post("/api/login")
-async def api_login(payload: dict = Body(...)):
-    import hmac as _hmac
+async def api_login(request: Request, payload: LoginRequest):
+    s = get_settings()
+    ip = request.client.host if request.client else "unknown"
+    retry = await login_limiter.retry_after(ip)
+    if retry > 0:
+        log.warning("web login rate-limited from %s (retry in %ss)", ip, retry)
+        _http_error(
+            429,
+            "too many failed attempts; try again shortly",
+            "rate_limit",
+            headers={"Retry-After": str(retry)},
+        )
 
-    pw = (payload.get("password") or "").strip()
-    expected = get_settings().web_password
-    if not expected or not _hmac.compare_digest(pw, expected):
-        log.warning("web login failed")
-        raise HTTPException(401, {"error": {"message": "bad password", "type": "auth"}})
+    pw = payload.password.strip()
+    expected = s.web_password
+    if not expected or not hmac.compare_digest(
+        pw.encode("utf-8"), expected.encode("utf-8")
+    ):
+        await login_limiter.record_failure(ip)
+        log.warning("web login failed from %s", ip)
+        raise _auth_error("bad password")
+
+    await login_limiter.reset(ip)
+    if s.web_token:
+        return {"ok": True, "token": s.web_token, "expires_in": None}
     return {"ok": True, "token": make_web_token(), "expires_in": WEB_TOKEN_TTL}
 
 
-@app.get("/api/notes", dependencies=[Depends(web_auth)])
-async def api_notes(limit: int = 50, offset: int = 0):
-    rows = await db.recent_notes(limit=min(limit, 200), offset=offset)
-    return {"notes": [_ser(r) for r in rows]}
+# ── notes: static paths before /api/notes/{note_id} ──
 
+@app.get("/api/notes", dependencies=[Depends(web_auth)])
+async def api_notes(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    rows, has_more = await db.recent_notes_page(limit=limit, offset=offset)
+    return {"notes": [_ser(r) for r in rows], "has_more": has_more}
+
+
+@app.post("/api/notes/text", dependencies=[Depends(web_auth)])
+async def api_ingest_text(request: Request, payload: TextIngestRequest):
+    """Quick capture without audio. Idempotent by header or short content window."""
+    text = payload.text
+
+    async def _do() -> dict[str, Any]:
+        try:
+            note_id, memory, embedded = await ingest.classify_and_store(
+                text, source="text"
+            )
+        except RuntimeError as e:
+            log.exception("classify unavailable")
+            _http_error(503, str(e), "upstream")
+        except Exception:
+            log.exception("classify failed")
+            _http_error(502, "classification failed", "upstream")
+        return {"id": note_id, "memory": memory, "embedded": embedded}
+
+    return await idempotency.run(
+        request, "note_text", idempotency.text_hash(text), _do
+    )
+
+
+@app.post("/api/ingest", dependencies=[Depends(web_auth)])
+async def api_ingest(
+    request: Request,
+    file: UploadFile = File(...),
+    source: str = Form(default="web"),
+):
+    """Webapp / Telegram path: audio -> STT -> classify -> store."""
+    audio = await _read_upload(file)
+    filename, content_type = _audio_meta(file)
+    if not audio:
+        _http_error(422, "empty audio file")
+    src = _source(source)
+
+    async def _do() -> dict[str, Any]:
+        try:
+            text = await ai.transcribe(audio, filename, content_type=content_type)
+        except RuntimeError as e:
+            log.exception("stt unavailable")
+            _http_error(503, str(e), "upstream")
+        except Exception:
+            log.exception("stt failed")
+            _http_error(502, "transcription failed", "upstream")
+        if not text:
+            _http_error(422, "no speech detected")
+        try:
+            note_id, memory, embedded = await ingest.classify_and_store(
+                text, source=src
+            )
+        except RuntimeError as e:
+            log.exception("classify unavailable")
+            _http_error(503, str(e), "upstream")
+        except Exception:
+            log.exception("classify failed")
+            _http_error(502, "classification failed", "upstream")
+        return {
+            "id": note_id,
+            "transcript": text,
+            "memory": memory,
+            "embedded": embedded,
+        }
+
+    return await idempotency.run(
+        request, "ingest", idempotency.audio_hash(audio), _do
+    )
+
+
+@app.get("/api/notes/{note_id}", dependencies=[Depends(web_auth)])
+async def api_note_detail(note_id: int):
+    row = await db.get_note(note_id)
+    if row is None:
+        _http_error(404, "note not found", "not_found")
+    return {"note": _ser(row)}
+
+
+@app.patch("/api/notes/{note_id}", dependencies=[Depends(web_auth)])
+async def api_note_update(note_id: int, payload: NoteUpdate):
+    fields = payload.model_dump(exclude_unset=True)
+    note = await ingest.update_note_fields(note_id, fields)
+    if note is None:
+        _http_error(404, "note not found", "not_found")
+    return {"note": _ser(note)}
+
+
+@app.delete("/api/notes/{note_id}", dependencies=[Depends(web_auth)])
+async def api_note_delete(note_id: int):
+    ok = await db.delete_note(note_id)
+    if not ok:
+        _http_error(404, "note not found", "not_found")
+    return {"ok": True, "id": note_id}
+
+
+@app.post("/api/notes/{note_id}/reclassify", dependencies=[Depends(web_auth)])
+async def api_note_reclassify(note_id: int):
+    try:
+        note = await ingest.reclassify_note(note_id)
+    except RuntimeError as e:
+        log.exception("reclassify unavailable")
+        _http_error(503, str(e), "upstream")
+    except Exception:
+        log.exception("reclassify failed")
+        _http_error(502, "reclassification failed", "upstream")
+    if note is None:
+        _http_error(404, "note not found", "not_found")
+    return {"note": _ser(note), "reclassified": True}
+
+
+# ── search ──
+
+@app.get("/api/search", dependencies=[Depends(web_auth)])
+async def api_search(
+    q: str = Query(min_length=0, max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    q = q.strip()
+    if not q or not re.search(r"\w", q, flags=re.UNICODE):
+        return {"notes": [], "mode": "keyword"}
+    embedding: list[float] | None = None
+    try:
+        embedding = await ai.embed(q)
+    except Exception:
+        log.warning("query embedding failed; keyword search only", exc_info=True)
+    mode = "hybrid" if embedding else "keyword"
+    rows = await db.search_hybrid(q, embedding, limit=limit)
+    return {"notes": [_ser(r) for r in rows], "mode": mode}
+
+
+# ── tasks ──
 
 @app.get("/api/tasks", dependencies=[Depends(web_auth)])
-async def api_tasks(status: str = "open", limit: int = 200):
-    rows = await db.all_tasks(status=status, limit=min(limit, 500))
+async def api_tasks(
+    status: str = "open",
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    if status not in ("open", "done"):
+        _http_error(422, "status must be 'open' or 'done'")
+    rows = await db.all_tasks(status=status, limit=limit)
+    return {"tasks": [_ser(r) for r in rows]}
+
+
+@app.get("/api/tasks/due", dependencies=[Depends(web_auth)])
+async def api_due():
+    rows = await db.due_tasks()
     return {"tasks": [_ser(r) for r in rows]}
 
 
@@ -277,10 +552,45 @@ async def api_task_done(task_id: int):
     return {"ok": True}
 
 
-@app.get("/api/tasks/due", dependencies=[Depends(web_auth)])
-async def api_due():
-    rows = await db.due_tasks()
-    return {"tasks": [dict(r) for r in rows]}
+@app.patch("/api/tasks/{task_id}", dependencies=[Depends(web_auth)])
+async def api_task_update(task_id: int, payload: TaskUpdate):
+    existing = await db.get_task(task_id)
+    if existing is None:
+        _http_error(404, "task not found", "not_found")
+
+    data = payload.model_dump(exclude_unset=True)
+    updates: dict[str, Any] = {}
+    if "status" in data:
+        updates["status"] = data["status"]
+    if "title" in data:
+        updates["title"] = data["title"]
+    if "originalTimeText" in data:
+        updates["original_time"] = data["originalTimeText"]
+
+    due_given = "dueUtc" in data
+    prec_given = "datePrecision" in data
+    if due_given:
+        updates["due_utc"] = data["dueUtc"]
+    if prec_given:
+        updates["date_precision"] = data["datePrecision"]
+
+    new_due = updates["due_utc"] if due_given else existing.get("due_utc")
+    if new_due is None:
+        if prec_given and data["datePrecision"] != "none":
+            _http_error(422, "datePrecision must be 'none' when dueUtc is null")
+        if not prec_given:
+            updates["date_precision"] = "none"
+    else:
+        if prec_given and data["datePrecision"] == "none":
+            _http_error(422, "datePrecision cannot be 'none' when dueUtc is set")
+        if not prec_given and (existing.get("date_precision") or "none") == "none":
+            updates["date_precision"] = "time"
+
+    ok = await db.update_task(task_id, updates)
+    if not ok:
+        _http_error(404, "task not found", "not_found")
+    task = await db.get_task(task_id)
+    return {"task": _ser(task)}
 
 
 # ─────────────── device reminder channel (ESP32 pull) ───────────────
@@ -296,7 +606,7 @@ async def api_reminders_pending(limit: int = 20):
     which is DeepSeek's third-person classification note and reads badly
     aloud ("User wants a reminder to check X in 2 minutes from the memo time").
     """
-    rows = await db.pending_for_device(limit=min(limit, 50))
+    rows = await db.pending_for_device(limit=min(max(limit, 1), 50))
     out = []
     for r in rows:
         d = dict(r)
@@ -306,7 +616,7 @@ async def api_reminders_pending(limit: int = 20):
             "title": d["title"],
             "type": d.get("type") or "todo",
             "datePrecision": d.get("date_precision") or "none",
-            "dueUtc": due.isoformat().replace("+00:00", "Z") if due else None,
+            "dueUtc": _iso_z(due),
             "originalTime": d.get("original_time") or "",
             # ready-made spoken/display line for the firmware
             "say": f"Reminder: {d['title']}",
@@ -315,7 +625,7 @@ async def api_reminders_pending(limit: int = 20):
     return {
         "count": len(out),
         "reminders": out,
-        "nextDueUtc": nxt.isoformat().replace("+00:00", "Z") if nxt else None,
+        "nextDueUtc": _iso_z(nxt),
     }
 
 
@@ -324,59 +634,8 @@ async def api_reminder_delivered(task_id: int):
     """Ack that the device has displayed (and optionally spoken) a reminder."""
     ok = await db.mark_device_notified(task_id)
     if not ok:
-        raise HTTPException(404, {"error": {"message": "reminder not pending",
-                                            "type": "not_found"}})
+        _http_error(404, "reminder not pending", "not_found")
     return {"ok": True, "id": task_id}
-
-
-@app.get("/api/search", dependencies=[Depends(web_auth)])
-async def api_search(q: str, limit: int = 20):
-    if not q.strip():
-        return {"notes": []}
-    rows = await db.search_lexical(q, limit=limit)
-    return {"notes": [_ser(r) for r in rows]}
-
-
-@app.post("/api/ingest", dependencies=[Depends(web_auth)])
-async def api_ingest(
-    file: UploadFile = File(...), source: str = Form(default="web")
-):
-    """Webapp / Telegram path: audio -> STT -> classify -> store."""
-    audio = await file.read()
-    try:
-        text = await ai.transcribe(audio, file.filename or "note.wav")
-    except RuntimeError as e:
-        raise HTTPException(503, {"error": "stt_unavailable", "message": str(e)})
-    if not text:
-        raise HTTPException(422, "no speech detected")
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        memory = await ai.classify(text, now_iso, get_settings().timezone)
-    except RuntimeError as e:
-        raise HTTPException(503, {"error": "classify_unavailable", "message": str(e)})
-    note_id = await db.insert_note(transcript=text, memory=memory, source=source)
-    vec = await ai.embed(memory.get("summary") or text)
-    if vec:
-        await db.set_embedding(note_id, vec)
-    return {"id": note_id, "transcript": text, "memory": memory, "embedded": bool(vec)}
-
-
-@app.post("/api/notes/text", dependencies=[Depends(web_auth)])
-async def api_ingest_text(payload: dict):
-    """Quick capture without audio - handy for testing."""
-    text = (payload.get("text") or "").strip()
-    if not text:
-        raise HTTPException(422, "empty text")
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        memory = await ai.classify(text, now_iso, get_settings().timezone)
-    except RuntimeError as e:
-        raise HTTPException(503, {"error": "classify_unavailable", "message": str(e)})
-    note_id = await db.insert_note(transcript=text, memory=memory, source="text")
-    vec = await ai.embed(memory.get("summary") or text)
-    if vec:
-        await db.set_embedding(note_id, vec)
-    return {"id": note_id, "memory": memory, "embedded": bool(vec)}
 
 
 @app.get("/healthz")
@@ -389,17 +648,44 @@ def _ser(row: dict) -> dict:
     for k, v in list(out.items()):
         if isinstance(v, datetime):
             out[k] = v.isoformat()
-    if "embedding" in out:
-        out.pop("embedding", None)
+    for internal in ("embedding", "raw_memory", "search_tsv"):
+        out.pop(internal, None)
     return out
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Make sure CORS is opt-in only; the PWA is served same-origin by default.
+_cors_origins = _INITIAL_SETTINGS.cors_origin_list
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+        expose_headers=["Retry-After"],
+    )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "microphone=(self), camera=(), geolocation=()"
+    )
+    # Swagger UI (opt-in via ENABLE_DOCS) loads its assets from a CDN and uses
+    # inline bootstrap code; don't send the strict app CSP on docs routes.
+    if not (
+        _INITIAL_SETTINGS.enable_docs
+        and request.url.path.startswith(("/docs", "/redoc", "/openapi.json"))
+    ):
+        response.headers.setdefault("Content-Security-Policy", _CSP)
+    if request.url.path.startswith(("/api/", "/v1/")):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 
 # serve the PWA at / (mounted last so /api and /v1 win)
 _WEB = Path(__file__).resolve().parent.parent / "web"

@@ -2,7 +2,9 @@
 import asyncio
 import json
 import logging
+import random
 import re
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -12,6 +14,44 @@ from .config import get_settings
 log = logging.getLogger(__name__)
 
 KINDS = ["thought", "idea", "task", "event", "decision", "question", "reference"]
+
+# Transient upstream failures worth retrying. 4xx other than 429 are permanent.
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+_MAX_ATTEMPTS = 3
+
+
+async def _sleep_before_retry(attempt: int, resp: httpx.Response | None = None) -> None:
+    delay = min(4.0, 0.5 * (2**attempt))
+    if resp is not None:
+        retry_after = resp.headers.get("retry-after")
+        if retry_after:
+            try:
+                delay = min(4.0, max(0.0, float(retry_after)))
+            except ValueError:
+                pass
+    await asyncio.sleep(delay + random.uniform(0, 0.15))
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient, url: str, **kwargs: Any
+) -> httpx.Response:
+    """POST with bounded retries for network errors, 429 and 5xx."""
+    last_exc: Exception | None = None
+    for attempt in range(_MAX_ATTEMPTS):
+        try:
+            resp = await client.post(url, **kwargs)
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt == _MAX_ATTEMPTS - 1:
+                raise
+            await _sleep_before_retry(attempt)
+            continue
+        if resp.status_code not in _RETRY_STATUS or attempt == _MAX_ATTEMPTS - 1:
+            return resp
+        await _sleep_before_retry(attempt, resp)
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("upstream request failed without a response")
 
 # --- lazy-loaded local embedding model (no API cost, fully private) ---
 _embedder = None
@@ -47,17 +87,35 @@ async def embed(text: str) -> list[float] | None:
     return [x / norm for x in v]
 
 
+def memory_text(transcript: str, memory: dict[str, Any]) -> str:
+    """Text used for both full-text indexing and semantic embeddings."""
+    parts = [
+        memory.get("title") or "",
+        memory.get("summary") or "",
+        transcript or "",
+        " ".join(memory.get("topics") or []),
+        " ".join(memory.get("people") or []),
+        " ".join(memory.get("projects") or []),
+    ]
+    return "\n".join(p for p in parts if p).strip()
+
+
 # --- ElevenLabs speech-to-text ---
-async def transcribe(audio: bytes, filename: str = "note.wav") -> str:
+async def transcribe(
+    audio: bytes,
+    filename: str = "note.wav",
+    content_type: str | None = None,
+) -> str:
     s = get_settings()
     if not s.elevenlabs_api_key:
         raise RuntimeError("ELEVENLABS_API_KEY not configured")
 
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
+        resp = await _post_with_retry(
+            client,
             "https://api.elevenlabs.io/v1/speech-to-text",
             headers={"xi-api-key": s.elevenlabs_api_key},
-            files={"file": (filename, audio, "audio/wav")},
+            files={"file": (filename, audio, content_type or "audio/wav")},
             data={"model_id": s.elevenlabs_stt_model},
         )
     if resp.status_code >= 300:
@@ -133,8 +191,14 @@ def _normalise(mem: dict[str, Any], transcript: str) -> dict[str, Any]:
         if prec not in ("none", "day", "time"):
             prec = "none"
         due = (t.get("dueUtc") or "").strip()
-        if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", due):
+        if re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", due):
+            try:
+                datetime.strptime(due, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                due = ""
+        else:
             due = ""
+        if not due:
             prec = "none"
         try:
             conf = int(t.get("confidence") or 0)
@@ -166,7 +230,8 @@ async def classify(transcript: str, now_iso: str, tz: str) -> dict[str, Any]:
         f"Voice memo transcript:\n{transcript}"
     )
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
+        resp = await _post_with_retry(
+            client,
             f"{s.deepseek_base_url}/chat/completions",
             headers={
                 "Authorization": f"Bearer {s.deepseek_api_key}",
@@ -207,7 +272,8 @@ async def answer_action(instructions: str, prompt: str) -> dict[str, Any]:
         raise RuntimeError("DEEPSEEK_API_KEY not configured")
     system = (instructions or "").strip() + ACTION_RETURN_INSTRUCTION
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
+        resp = await _post_with_retry(
+            client,
             f"{s.deepseek_base_url}/chat/completions",
             headers={
                 "Authorization": f"Bearer {s.deepseek_api_key}",
@@ -262,7 +328,8 @@ async def speak(text: str, response_format: str = "pcm") -> bytes:
         raise RuntimeError("ELEVENLABS_API_KEY_TTS not configured")
     voice = s.elevenlabs_voice_id or "21m00Tcm4TlvDq8ikWAM"
     async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
+        resp = await _post_with_retry(
+            client,
             f"https://api.elevenlabs.io/v1/text-to-speech/{voice}",
             params={"output_format": "pcm_24000"},
             headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/pcm"},

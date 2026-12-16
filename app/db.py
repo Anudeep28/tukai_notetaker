@@ -3,8 +3,12 @@
 Embeddings are stored as REAL[] (no pgvector extension required) and cosine
 similarity is computed in SQL. Fine for a personal archive up to ~50k notes.
 """
+from __future__ import annotations
+
+import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,6 +23,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
     id              BIGSERIAL PRIMARY KEY,
     created_utc     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_utc     TIMESTAMPTZ NOT NULL DEFAULT now(),
     source          TEXT NOT NULL DEFAULT 'device',
     transcript      TEXT NOT NULL DEFAULT '',
     title           TEXT NOT NULL DEFAULT '',
@@ -58,12 +63,58 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_due_idx ON tasks (due_utc)
     WHERE status = 'open' AND due_utc IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tasks_note_idx ON tasks (note_id);
+CREATE INDEX IF NOT EXISTS tasks_title_tsv_idx ON tasks
+    USING gin (to_tsvector('simple', title));
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key             TEXT PRIMARY KEY,
+    endpoint        TEXT NOT NULL,
+    response        JSONB NOT NULL,
+    created_utc     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_utc     TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idempotency_expires_idx ON idempotency_keys (expires_utc);
 
 CREATE TABLE IF NOT EXISTS settings_kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+# Public note columns (never expose the embedding, raw model output or tsvector).
+NOTE_COLUMNS = """
+    n.id, n.created_utc, n.updated_utc, n.source, n.transcript, n.title, n.summary,
+    n.kind, n.language, n.importance, n.topics, n.people, n.projects,
+    n.decisions, n.facts, n.questions, n.schema_version
+"""
+
+TASKS_JSON = """
+    COALESCE((
+        SELECT json_agg(t.* ORDER BY t.due_utc NULLS LAST, t.id)
+        FROM tasks t WHERE t.note_id = n.id
+    ), '[]'::json) AS tasks
+"""
+
+_NOTE_FIELD_TO_COLUMN = {
+    "title": "title",
+    "summary": "summary",
+    "kind": "kind",
+    "importance": "importance",
+    "topics": "topics",
+    "people": "people",
+    "projects": "projects",
+    "decisions": "decisions",
+    "facts": "facts",
+    "questions": "questions",
+}
+
+_TASK_FIELD_TO_COLUMN = {
+    "status": "status",
+    "title": "title",
+    "due_utc": "due_utc",
+    "date_precision": "date_precision",
+    "original_time": "original_time",
+}
 
 
 def fix_dsn(url: str) -> str:
@@ -78,7 +129,12 @@ def fix_dsn(url: str) -> str:
 async def get_conn():
     s = get_settings()
     conn = await psycopg.AsyncConnection.connect(
-        fix_dsn(s.database_url), row_factory=dict_row, autocommit=False
+        fix_dsn(s.database_url),
+        row_factory=dict_row,
+        autocommit=False,
+        # Keep API timestamps (created_utc, due_utc, JSON task timestamps)
+        # deterministically UTC regardless of the Postgres server timezone.
+        options="-c timezone=UTC",
     )
     try:
         yield conn
@@ -88,7 +144,9 @@ async def get_conn():
 
 async def init_db() -> None:
     s = get_settings()
-    conn = await psycopg.AsyncConnection.connect(fix_dsn(s.database_url))
+    conn = await psycopg.AsyncConnection.connect(
+        fix_dsn(s.database_url), options="-c timezone=UTC"
+    )
     try:
         async with conn.cursor() as cur:
             await cur.execute(SCHEMA)
@@ -97,6 +155,10 @@ async def init_db() -> None:
             await cur.execute(
                 "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
                 "device_notified_at TIMESTAMPTZ"
+            )
+            await cur.execute(
+                "ALTER TABLE notes ADD COLUMN IF NOT EXISTS "
+                "updated_utc TIMESTAMPTZ NOT NULL DEFAULT now()"
             )
         await conn.commit()
     finally:
@@ -111,16 +173,8 @@ def _vec(embedding: list[float] | None) -> str | None:
     return "{" + ",".join(f"{x:.6f}" for x in embedding) + "}"
 
 
-async def insert_note(
-    *,
-    transcript: str,
-    memory: dict[str, Any],
-    source: str = "device",
-    embedding: list[float] | None = None,
-    raw_memory: dict | None = None,
-) -> int:
-    """Insert one note plus its tasks atomically. Returns the new note id."""
-    tsv_src = " ".join(
+def _tsv_source(transcript: str, memory: dict[str, Any]) -> str:
+    return " ".join(
         filter(
             None,
             [
@@ -129,9 +183,38 @@ async def insert_note(
                 transcript,
                 " ".join(memory.get("topics") or []),
                 " ".join(memory.get("people") or []),
+                " ".join(memory.get("projects") or []),
             ],
         )
     )
+
+
+def _norm_title(title: str | None) -> str:
+    return " ".join((title or "").lower().split())
+
+
+def _prefix_tsquery(q: str) -> str:
+    """Build a safe AND-of-prefixes tsquery for typeahead-style matching.
+
+    Only word characters survive, so this cannot inject tsquery operators.
+    Keep it short so a pathological query can't blow up the parser.
+    """
+    tokens = re.findall(r"\w+", q.lower(), flags=re.UNICODE)[:8]
+    tokens = [t[:64] for t in tokens if t]
+    return " & ".join(f"{t}:*" for t in tokens)
+
+
+async def insert_note(
+    *,
+    transcript: str,
+    memory: dict[str, Any],
+    source: str = "device",
+    embedding: list[float] | None = None,
+    raw_memory: dict | None = None,
+    search_text: str | None = None,
+) -> int:
+    """Insert one note plus its tasks atomically. Returns the new note id."""
+    tsv_src = search_text if search_text is not None else _tsv_source(transcript, memory)
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -201,22 +284,211 @@ async def set_embedding(note_id: int, embedding: list[float]) -> None:
         await conn.commit()
 
 
+async def recent_notes_page(limit: int = 50, offset: int = 0) -> tuple[list[dict], bool]:
+    """Return (page, has_more) using limit+1 to avoid a count query."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {NOTE_COLUMNS}, {TASKS_JSON}
+                FROM notes n
+                ORDER BY n.created_utc DESC, n.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                (limit + 1, offset),
+            )
+            rows = await cur.fetchall()
+    return rows[:limit], len(rows) > limit
+
+
 async def recent_notes(limit: int = 50, offset: int = 0):
+    rows, _ = await recent_notes_page(limit=limit, offset=offset)
+    return rows
+
+
+async def get_note(note_id: int):
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT {NOTE_COLUMNS}, {TASKS_JSON}
+                FROM notes n WHERE n.id = %s
+                """,
+                (note_id,),
+            )
+            return await cur.fetchone()
+
+
+async def update_note(
+    note_id: int,
+    fields: dict[str, Any],
+    *,
+    embedding: list[float] | None = None,
+    search_text: str,
+) -> bool:
+    """Apply editable note fields; refresh full-text index and optionally embedding."""
+    sets: list[str] = []
+    params: list[Any] = []
+    for name, value in fields.items():
+        column = _NOTE_FIELD_TO_COLUMN.get(name)
+        if column is None:
+            raise ValueError(f"unsupported note field: {name}")
+        sets.append(f"{column} = %s")
+        params.append(value)
+    sets.append("search_tsv = to_tsvector('simple', %s)")
+    params.append(search_text)
+    sets.append("updated_utc = now()")
+    sets.append("raw_memory = COALESCE(raw_memory, '{}'::jsonb) || %s::jsonb")
+    params.append(json.dumps(fields))
+    if embedding is not None:
+        sets.append("embedding = %s::real[]")
+        params.append(_vec(embedding))
+    params.append(note_id)
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"UPDATE notes SET {', '.join(sets)} WHERE id = %s",
+                params,
+            )
+            updated = cur.rowcount > 0
+        await conn.commit()
+    return updated
+
+
+async def delete_note(note_id: int) -> bool:
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM notes WHERE id = %s RETURNING id", (note_id,))
+            row = await cur.fetchone()
+        await conn.commit()
+    return row is not None
+
+
+async def reclassify_note(
+    note_id: int,
+    memory: dict[str, Any],
+    *,
+    embedding: list[float] | None = None,
+    search_text: str,
+) -> bool:
+    """Replace note fields and open tasks; keep completed tasks.
+
+    Completed tasks survive reclassification (history is not lost). If the new
+    memory contains a task with the same normalised title as a completed task,
+    it is not inserted again.
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT id FROM notes WHERE id = %s FOR UPDATE", (note_id,))
+            if await cur.fetchone() is None:
+                await conn.rollback()
+                return False
+
+            await cur.execute(
+                "SELECT title FROM tasks WHERE note_id = %s AND status = 'done'",
+                (note_id,),
+            )
+            done_titles = {_norm_title(r["title"]) for r in await cur.fetchall()}
+
+            await cur.execute(
+                "DELETE FROM tasks WHERE note_id = %s AND status = 'open'",
+                (note_id,),
+            )
+            for t in memory.get("tasks") or []:
+                title = (t.get("title") or "").strip()
+                if not title:
+                    continue
+                if _norm_title(title) in done_titles:
+                    continue
+                await cur.execute(
+                    """
+                    INSERT INTO tasks
+                        (note_id, title, due_utc, date_precision,
+                         original_time, confidence, type)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        note_id,
+                        title[:500],
+                        t.get("dueUtc") or None,
+                        t.get("datePrecision") or "none",
+                        t.get("originalTimeText") or "",
+                        int(t.get("confidence") or 0),
+                        t.get("type") or "todo",
+                    ),
+                )
+
+            sets = [
+                "title = %s", "summary = %s", "kind = %s", "language = %s",
+                "importance = %s", "topics = %s", "people = %s", "projects = %s",
+                "decisions = %s", "facts = %s", "questions = %s",
+                "schema_version = %s", "raw_memory = %s::jsonb",
+                "search_tsv = to_tsvector('simple', %s)",
+                "updated_utc = now()",
+            ]
+            params: list[Any] = [
+                (memory.get("title") or "")[:500],
+                memory.get("summary") or "",
+                memory.get("kind") or "thought",
+                memory.get("language") or "en",
+                int(memory.get("importance") or 1),
+                memory.get("topics") or [],
+                memory.get("people") or [],
+                memory.get("projects") or [],
+                memory.get("decisions") or [],
+                memory.get("facts") or [],
+                memory.get("questions") or [],
+                int(memory.get("schemaVersion") or 1),
+                json.dumps(memory),
+                search_text,
+            ]
+            if embedding is not None:
+                sets.append("embedding = %s::real[]")
+                params.append(_vec(embedding))
+            params.append(note_id)
+            await cur.execute(
+                f"UPDATE notes SET {', '.join(sets)} WHERE id = %s",
+                params,
+            )
+        await conn.commit()
+    return True
+
+
+async def get_task(task_id: int):
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                SELECT n.*, COALESCE(
-                    json_agg(t.* ORDER BY t.due_utc NULLS LAST)
-                    FILTER (WHERE t.id IS NOT NULL), '[]') AS tasks
-                FROM notes n LEFT JOIN tasks t ON t.note_id = n.id
-                GROUP BY n.id
-                ORDER BY n.created_utc DESC
-                LIMIT %s OFFSET %s
+                SELECT t.*, n.title AS note_title, n.summary AS note_summary
+                FROM tasks t LEFT JOIN notes n ON n.id = t.note_id
+                WHERE t.id = %s
                 """,
-                (limit, offset),
+                (task_id,),
             )
-            return await cur.fetchall()
+            return await cur.fetchone()
+
+
+async def update_task(task_id: int, fields: dict[str, Any]) -> bool:
+    sets: list[str] = []
+    params: list[Any] = []
+    for name, value in fields.items():
+        column = _TASK_FIELD_TO_COLUMN.get(name)
+        if column is None:
+            raise ValueError(f"unsupported task field: {name}")
+        sets.append(f"{column} = %s")
+        params.append(value)
+    if not sets:
+        return False
+    params.append(task_id)
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"UPDATE tasks SET {', '.join(sets)} WHERE id = %s",
+                params,
+            )
+            updated = cur.rowcount > 0
+        await conn.commit()
+    return updated
 
 
 async def due_tasks(limit: int = 100):
@@ -230,7 +502,7 @@ async def due_tasks(limit: int = 100):
                   AND t.due_utc IS NOT NULL
                   AND t.due_utc <= now()
                   AND t.notified_at IS NULL
-                ORDER BY t.due_utc ASC
+                ORDER BY t.due_utc ASC, t.id ASC
                 LIMIT %s
                 """,
                 (limit,),
@@ -246,7 +518,7 @@ async def all_tasks(status: str = "open", limit: int = 200):
                 SELECT t.*, n.title AS note_title, n.summary AS note_summary
                 FROM tasks t JOIN notes n ON n.id = t.note_id
                 WHERE t.status = %s
-                ORDER BY t.due_utc NULLS LAST, t.created_utc DESC
+                ORDER BY t.due_utc NULLS LAST, t.created_utc DESC, t.id DESC
                 LIMIT %s
                 """,
                 (status, limit),
@@ -290,7 +562,7 @@ async def pending_for_device(limit: int = 20):
                   AND t.due_utc IS NOT NULL
                   AND t.due_utc <= now()
                   AND t.device_notified_at IS NULL
-                ORDER BY t.due_utc ASC
+                ORDER BY t.due_utc ASC, t.id ASC
                 LIMIT %s
                 """,
                 (limit,),
@@ -331,37 +603,161 @@ async def mark_device_notified(task_id: int) -> bool:
 
 
 async def search_lexical(q: str, limit: int = 20):
+    """FTS over notes and task titles, with prefix matching for typeahead."""
+    preq = _prefix_tsquery(q)
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                """
-                SELECT n.*, ts_rank(n.search_tsv, plainto_tsquery('simple', %s)) AS rank
-                FROM notes n
-                WHERE n.search_tsv @@ plainto_tsquery('simple', %s)
-                ORDER BY rank DESC, n.created_utc DESC
+                f"""
+                WITH p AS (
+                    SELECT websearch_to_tsquery('simple', %s) AS webq,
+                           CASE WHEN %s <> '' THEN to_tsquery('simple', %s) ELSE NULL END AS preq
+                )
+                SELECT {NOTE_COLUMNS},
+                       {TASKS_JSON},
+                       (COALESCE(ts_rank_cd(n.search_tsv, p.webq), 0)
+                        + COALESCE(ts_rank_cd(n.search_tsv, p.preq), 0)) AS rank
+                FROM notes n CROSS JOIN p
+                WHERE (p.preq IS NOT NULL AND n.search_tsv @@ p.preq)
+                   OR (numnode(p.webq) > 0 AND n.search_tsv @@ p.webq)
+                   OR (p.preq IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM tasks tt
+                        WHERE tt.note_id = n.id
+                          AND to_tsvector('simple', tt.title) @@ p.preq))
+                   OR (numnode(p.webq) > 0 AND EXISTS (
+                        SELECT 1 FROM tasks tt
+                        WHERE tt.note_id = n.id
+                          AND to_tsvector('simple', tt.title) @@ p.webq))
+                ORDER BY rank DESC, n.created_utc DESC, n.id DESC
                 LIMIT %s
                 """,
-                (q, q, limit),
+                (q, preq, preq, limit),
             )
             return await cur.fetchall()
 
 
 async def search_semantic(embedding: list[float], limit: int = 20):
-    """Cosine similarity computed in SQL over REAL[] — no pgvector needed."""
+    """Cosine similarity computed in SQL over REAL[] — no pgvector needed.
+
+    Vectors are L2-normalised by `ai.embed`, so the dot product IS cosine
+    similarity (higher = closer). Do not subtract from 1: that is distance and
+    would rank the least-similar notes first.
+    """
+    if not embedding:
+        return []
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                """
-                SELECT n.*,
-                       1 - (
-                           SELECT SUM(a * b)
+                f"""
+                SELECT {NOTE_COLUMNS},
+                       {TASKS_JSON},
+                       (
+                           SELECT COALESCE(SUM(a * b), 0)
                            FROM unnest(n.embedding, %s::real[]) AS t(a, b)
                        ) AS similarity
                 FROM notes n
                 WHERE n.embedding IS NOT NULL
-                ORDER BY similarity DESC
+                ORDER BY similarity DESC, n.created_utc DESC, n.id DESC
                 LIMIT %s
                 """,
                 (_vec(embedding), limit),
+            )
+            return await cur.fetchall()
+
+
+async def search_hybrid(q: str, embedding: list[float] | None, limit: int = 20):
+    """Merge lexical and semantic candidates with reciprocal-rank fusion."""
+    candidate_limit = min(max(limit * 3, 30), 200)
+    if embedding:
+        lex_rows, sem_rows = await asyncio.gather(
+            search_lexical(q, candidate_limit),
+            search_semantic(embedding, candidate_limit),
+        )
+    else:
+        lex_rows, sem_rows = await search_lexical(q, candidate_limit), []
+
+    scores: dict[int, float] = {}
+    merged: dict[int, dict] = {}
+    for rows in (lex_rows, sem_rows):
+        for rank, row in enumerate(rows, start=1):
+            note_id = row["id"]
+            scores[note_id] = scores.get(note_id, 0.0) + 1.0 / (60 + rank)
+            merged.setdefault(note_id, row)
+
+    def sort_key(row: dict) -> tuple[float, float]:
+        created = row.get("created_utc")
+        stamp = created.timestamp() if created is not None else 0.0
+        return (-scores[row["id"]], -stamp)
+
+    return sorted(merged.values(), key=sort_key)[:limit]
+
+
+# ─────────────────────── idempotency replay cache ───────────────────────
+
+async def get_idempotency(key: str) -> dict | None:
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT response FROM idempotency_keys "
+                "WHERE key = %s AND expires_utc > now()",
+                (key,),
+            )
+            row = await cur.fetchone()
+    return row["response"] if row else None
+
+
+async def put_idempotency(
+    key: str, endpoint: str, response: dict, ttl_seconds: int
+) -> None:
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM idempotency_keys WHERE expires_utc < now() - interval '1 day'"
+            )
+            await cur.execute(
+                """
+                INSERT INTO idempotency_keys (key, endpoint, response, created_utc, expires_utc)
+                VALUES (%s, %s, %s::jsonb, now(), now() + (%s * interval '1 second'))
+                ON CONFLICT (key) DO UPDATE SET
+                    endpoint = EXCLUDED.endpoint,
+                    response = EXCLUDED.response,
+                    created_utc = now(),
+                    expires_utc = EXCLUDED.expires_utc
+                """,
+                (key, endpoint, json.dumps(response), ttl_seconds),
+            )
+        await conn.commit()
+
+
+@asynccontextmanager
+async def advisory_lock(key: str):
+    """Serialize work for a key across async tasks and processes."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,)
+            )
+        try:
+            yield
+        except BaseException:
+            await conn.rollback()
+            raise
+        else:
+            await conn.commit()
+
+
+# ─────────────────────── backfill helpers ───────────────────────
+
+async def notes_for_backfill(force: bool = False):
+    """Rows needed to (re)compute embeddings; `force` includes embedded notes."""
+    where = "" if force else "WHERE embedding IS NULL"
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT id, transcript, title, summary, topics, people, projects
+                FROM notes n {where}
+                ORDER BY id ASC
+                """
             )
             return await cur.fetchall()

@@ -1,10 +1,14 @@
-"""Reminder dispatcher: polls due tasks and pushes them to Telegram."""
+"""Reminder dispatcher: polls due tasks and pushes them to Telegram.
+
+APScheduler is imported lazily inside `start_scheduler` so `dispatch_due` can be
+unit-tested (and imported by tooling) without the scheduler dependency.
+"""
+from __future__ import annotations
+
 import logging
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from . import db
 from .config import get_settings
@@ -15,7 +19,6 @@ log = logging.getLogger(__name__)
 async def _send_telegram(text: str) -> bool:
     s = get_settings()
     if not s.telegram_bot_token or not s.telegram_chat_id:
-        log.info("[reminder] %s", text.replace("\n", " | "))
         return False
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.post(
@@ -30,6 +33,12 @@ async def _send_telegram(text: str) -> bool:
 
 async def dispatch_due() -> None:
     s = get_settings()
+    # No Telegram configured means this channel is disabled, not a failed
+    # delivery. Returning early avoids selecting/logging the same due tasks on
+    # every 60s tick and avoids marking them notified without sending anything.
+    # (The device reminder channel is independent and unaffected.)
+    if not s.telegram_bot_token or not s.telegram_chat_id:
+        return
     tz = ZoneInfo(s.timezone)
     try:
         tasks = await db.due_tasks()
@@ -53,18 +62,23 @@ async def dispatch_due() -> None:
             await db.mark_notified(t["id"])
             log.info("[reminder] sent task #%s", t["id"])
         else:
-            # don't mark notified if delivery failed and no logger fallback
-            if get_settings().telegram_bot_token:
-                log.warning("[reminder] delivery failed for #%s", t["id"])
+            log.warning("[reminder] delivery failed for #%s", t["id"])
 
 
 def _esc(s: str) -> str:
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def start_scheduler() -> AsyncIOScheduler:
-    sched = AsyncIOScheduler(timezone=get_settings().timezone)
+def start_scheduler():
+    """Create and start the 60s dispatcher (imports APScheduler lazily)."""
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    s = get_settings()
+    sched = AsyncIOScheduler(timezone=s.timezone)
     sched.add_job(dispatch_due, "interval", minutes=1, id="due_dispatch", max_instances=1)
     sched.start()
-    log.info("scheduler started (due check every 60s)")
+    if s.telegram_bot_token and s.telegram_chat_id:
+        log.info("scheduler started (due check every 60s)")
+    else:
+        log.info("scheduler started; Telegram not configured, due dispatch is idle")
     return sched

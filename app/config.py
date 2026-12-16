@@ -1,12 +1,60 @@
 """Configuration — all via environment, no hardcoded secrets."""
+import os
 from functools import lru_cache
+
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Tests (or unusual deployments) can point at a different dotenv file or
+# disable dotenv loading with NOTETAKER_ENV_FILE=none before importing the app.
+_ENV_FILE = os.environ.get("NOTETAKER_ENV_FILE", ".env")
+if _ENV_FILE.strip().lower() in {"", "none", "off", "false"}:
+    _ENV_FILE = None
+
+# Values shipped in .env.example / config defaults must never reach production.
+_PLACEHOLDER_MARKERS = (
+    "change-me",
+    "changeme",
+    "change_me",
+    "replace-me",
+    "replace_me",
+    "replaceme",
+    "your-secret",
+    "your_secret",
+    "placeholder",
+    "example",
+)
+_PLACEHOLDER_EXACT = {
+    "password",
+    "secret",
+    "test",
+    "admin",
+    "12345678",
+    "1234567890",
+    "changeit",
+}
+
+
+def _check_secret(name: str, value: str, *, min_len: int) -> None:
+    """Reject empty, short, whitespace-padded, or sample secrets."""
+    raw = value or ""
+    if raw != raw.strip():
+        raise ValueError(f"{name} must not have leading or trailing whitespace")
+    if len(raw) < min_len:
+        raise ValueError(f"{name} must be at least {min_len} characters")
+    low = raw.lower()
+    if low in _PLACEHOLDER_EXACT or any(m in low for m in _PLACEHOLDER_MARKERS):
+        raise ValueError(
+            f"{name} is still a placeholder/example value; set a real random secret"
+        )
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=_ENV_FILE, env_file_encoding="utf-8", extra="ignore"
+    )
 
-    # --- database (host Postgres 18.6 on :5433, NOT CasaOS :5432) ---
+    # --- database (host Postgres on :5433; change for your deployment) ---
     database_url: str = "postgresql://notetaker:changeme@127.0.0.1:5433/notetaker"
 
     # --- external AI ---
@@ -26,12 +74,16 @@ class Settings(BaseSettings):
     # --- server ---
     public_base_url: str = "http://127.0.0.1:8099"
     # token the ESP32 sends as its bearer; must be >=10 chars (firmware check)
-    device_token: str = "pala-device-token-change-me"
+    device_token: str = ""
     # webapp session password (simple gate for now)
-    web_password: str = "changeme"
-    web_secret: str = "change-me-to-a-long-random-string"
+    web_password: str = ""
+    web_secret: str = ""
     # optional fixed web token; if set, web_auth accepts ONLY this value
     web_token: str = ""
+    # optional comma-separated cross-origin allow-list; empty = same-origin only
+    cors_origins: str = ""
+    # /docs and /openapi.json are disabled unless explicitly enabled
+    enable_docs: bool = False
 
     # --- notifications ---
     telegram_bot_token: str = ""
@@ -40,6 +92,43 @@ class Settings(BaseSettings):
 
     # --- tts (optional; device can read answers aloud) ---
     tts_enabled: bool = False
+
+    # --- Sprint 1: ingestion, dedupe, limits, scheduling ---
+    max_audio_upload_bytes: int = Field(
+        default=25_000_000,
+        validation_alias=AliasChoices("MAX_AUDIO_UPLOAD_BYTES", "MAX_UPLOAD_BYTES"),
+    )
+    dedupe_window_seconds: int = 600
+    idempotency_ttl_seconds: int = 86_400
+    login_max_attempts: int = 5
+    login_window_seconds: int = 300
+    scheduler_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_security(self) -> "Settings":
+        _check_secret("DEVICE_TOKEN", self.device_token, min_len=10)
+        _check_secret("WEB_PASSWORD", self.web_password, min_len=8)
+        _check_secret("WEB_SECRET", self.web_secret, min_len=16)
+        if self.web_token:
+            _check_secret("WEB_TOKEN", self.web_token, min_len=16)
+        if not self.database_url.strip():
+            raise ValueError("DATABASE_URL must not be empty")
+        if self.max_audio_upload_bytes < 1024:
+            raise ValueError("MAX_AUDIO_UPLOAD_BYTES must be at least 1024")
+        if self.dedupe_window_seconds < 0 or self.idempotency_ttl_seconds < 0:
+            raise ValueError("dedupe/idempotency windows must not be negative")
+        if self.login_max_attempts < 1 or self.login_window_seconds < 1:
+            raise ValueError("login rate-limit settings must be positive")
+        origins = self.cors_origin_list
+        if any(origin == "*" for origin in origins):
+            raise ValueError(
+                "CORS_ORIGINS must list explicit origins; wildcard '*' is not allowed"
+            )
+        return self
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
 @lru_cache

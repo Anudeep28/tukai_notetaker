@@ -1,0 +1,19 @@
+# Development / verification dependencies only -- NOT for production.
+# Production runtime dependencies (including APScheduler) live in requirements.txt.
+#
+# APScheduler is production-only and is not required to run the verification
+# suite: tests/verify_helpers.py installs a minimal fake `apscheduler` module
+# when the real package is absent, and the suite is fully synchronous (no
+# pytest-asyncio needed).
+#
+# Run from the repository root against a dedicated, disposable Postgres
+# database that already exists (the suite creates the app schema there and
+# truncates all of its tables before each test; it never drops the database):
+#
+#   VERIFY_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/notetaker_verify \
+#       python -m pytest
+#
+# The suite sets its own test secrets / DATABASE_URL from VERIFY_DATABASE_URL
+# and mocks all AI calls; no API keys are required.
+pytest>=8.4,<9
+httpx>=0.27,<1
