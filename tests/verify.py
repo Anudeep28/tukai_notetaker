@@ -56,7 +56,7 @@ def req(path, payload=None, headers=None, timeout=120):
             try:
                 return resp.status, json.loads(raw)
             except json.JSONDecodeError:
-                return resp.status, raw.decode()[:300]
+                return resp.status, raw.decode()[:4000]
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()[:300]
     except Exception as e:
@@ -68,7 +68,7 @@ def req(path, payload=None, headers=None, timeout=120):
 
 def login_web():
     pw = load_env("WEB_PASSWORD")
-    c, b = req("/api/login", {"password": pw})
+    c, b = req("/api/login", {"password": pw}, headers={"Content-Type": "application/json"})
     if c == 200 and isinstance(b, dict) and b.get("token"):
         return b["token"]
     return ""
