@@ -10,7 +10,7 @@ Record a thought, a task, or a reminder into the device; the backend transcribes
 2. **Understand** — DeepSeek classifies the transcript into a structured memory: `title`, `summary`, `kind` (`thought` / `idea` / `task` / `event` / `decision` / `question` / `reference`), `tasks` with due times, `people`, `projects`, `topics`.
 3. **Store & search** — notes and tasks go into Postgres; a 256-dim embedding (local `all-MiniLM-L6-v2`, CPU, private) is stored for semantic retrieval plus a full-text index.
 4. **Review** — a small PWA at `/` shows notes, tasks and search but is gated behind a login (`WEB_PASSWORD`).
-5. **Reminders** — a 60 s scheduler pushes due tasks/reminders to Telegram; independently, the device pulls `GET /api/reminders/pending` on wake, displays a `REMINDER` screen, acknowledges delivery, and sets an RTC wake timer for the next due reminder so it wakes by itself even when asleep.
+5. **Reminders** — a 60 s scheduler pushes due tasks/reminders to Telegram; independently, the device pulls `GET /api/reminders/pending` on wake, displays a `REMINDER` screen and — when `TTS_ENABLED=true` — speaks it aloud via `/v1/audio/speech`, acknowledges delivery, and sets an RTC wake timer for the next due reminder so it wakes by itself even when asleep.
 6. **Ask** — a long press on the device asks a question about your notes. The backend answers through DeepSeek (the firmware's `pala_action_response` JSON contract) and can read the answer aloud using ElevenLabs TTS (`POST /v1/audio/speech`, 24 kHz PCM).
 
 ## Architecture
