@@ -69,6 +69,39 @@ async def dispatch_due() -> None:
         else:
             log.warning("[reminder] delivery failed for #%s", t["id"])
 
+    await _warn_unacked_device(s)
+
+
+async def _warn_unacked_device(s) -> None:
+    """Follow up when a due reminder still has no device acknowledgement.
+
+    The ESP32 pulls reminders on wake; if it is asleep, offline or its wake
+    timer missed, Telegram already told the user but the device never acked.
+    Sends ONE short follow-up per due time ("device hasn't picked it up").
+    """
+    try:
+        rows = await db.unacked_device_reminders(s.device_unacked_after_seconds)
+    except Exception:
+        log.exception("unacked_device_reminders failed")
+        return
+    if not rows:
+        return
+    tz = ZoneInfo(s.timezone)
+    minutes = max(1, round(s.device_unacked_after_seconds / 60))
+    for t in rows:
+        due = t["due_utc"]
+        when = due.astimezone(tz).strftime("%a %d %b, %I:%M %p")
+        msg = (
+            f"⚠️ <b>{_esc(t['title'])}</b> was due {when}, but the device "
+            f"hasn't picked it up yet ({minutes} min, no ack). "
+            "It may be asleep or offline."
+        )
+        if await _send_telegram(msg):
+            await db.mark_device_unacked_warned(t["id"])
+            log.info("[watchdog] warned device unacked task #%s", t["id"])
+        else:
+            log.warning("[watchdog] warning failed for #%s", t["id"])
+
 
 def _esc(s: str) -> str:
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

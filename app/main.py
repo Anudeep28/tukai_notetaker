@@ -15,7 +15,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -151,7 +151,7 @@ def reset_login_rate_limit() -> None:
 
 def _http_error(
     status: int, message: str, type_: str = "request", headers: dict[str, str] | None = None
-):
+) -> NoReturn:
     raise HTTPException(
         status_code=status,
         detail={"error": {"message": message, "type": type_}},
@@ -735,6 +735,81 @@ async def api_reminder_delivered(task_id: int):
     return {"ok": True, "id": task_id}
 
 
+# ─────────────── device health telemetry (ESP32 push) ───────────────
+# The firmware posts a small snapshot on every wake (firmware, battery, RSSI,
+# wake cause, last sleep decision). Web-auth reads the latest one for the
+# PWA's Device card. The POST is deliberately lenient: telemetry from an
+# older/newer firmware must never be rejected for an extra or missing field.
+
+def _health_int(
+    payload: dict[str, Any], key: str, lo: int | None = None, hi: int | None = None
+) -> int | None:
+    value = payload.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if lo is not None and number < lo:
+        return None
+    if hi is not None and number > hi:
+        return None
+    return number
+
+
+def _health_epoch(payload: dict[str, Any], key: str) -> datetime | None:
+    value = _health_int(payload, key)
+    # Accept only plausible epoch seconds (2023 … 2100); 0/absent means none.
+    if value is None or value < 1_700_000_000 or value > 4_102_444_800:
+        return None
+    return datetime.fromtimestamp(value, tz=timezone.utc)
+
+
+def _health_text(payload: dict[str, Any], key: str, limit: int) -> str:
+    value = payload.get(key)
+    return "" if value is None else str(value)[:limit]
+
+
+@app.post("/api/device/health", dependencies=[Depends(device_auth)])
+async def api_device_health_report(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        _http_error(422, "invalid json")
+    if not isinstance(payload, dict):
+        _http_error(422, "json object expected")
+
+    fields = {
+        "firmware": _health_text(payload, "firmware", 64),
+        "battery_pct": _health_int(payload, "batteryPct", 0, 100),
+        "rssi": _health_int(payload, "rssi", -150, 0),
+        "wake_cause": _health_text(payload, "wakeCause", 32),
+        "wake_cause_code": _health_int(payload, "wakeCauseCode", -1, 100),
+        "next_reminder": _health_epoch(payload, "nextReminderEpoch"),
+        "sleep_next_reminder": _health_epoch(payload, "sleepNextReminderEpoch"),
+        "sleep_wait_sec": _health_int(payload, "sleepWaitSec", 0, 30 * 24 * 3600),
+        "sleep_arm": _health_text(payload, "sleepArm", 32),
+        "free_heap": _health_int(payload, "freeHeap", 0),
+        "uptime_ms": _health_int(payload, "uptimeMs", 0),
+        "raw": payload,
+    }
+    health_id = await db.insert_device_health(fields)
+    log.info(
+        "[health] #%d fw=%s battery=%s rssi=%s wake=%s(%s) wait=%s arm=%s",
+        health_id, fields["firmware"], fields["battery_pct"], fields["rssi"],
+        fields["wake_cause"], fields["wake_cause_code"],
+        fields["sleep_wait_sec"], fields["sleep_arm"],
+    )
+    return {"ok": True, "id": health_id}
+
+
+@app.get("/api/device/health", dependencies=[Depends(web_auth)])
+async def api_device_health_latest():
+    row = await db.latest_device_health()
+    return {"health": _ser(row) if row is not None else None}
+
+
 @app.get("/share", include_in_schema=False)
 @app.get("/share/", include_in_schema=False)
 async def share_page():
@@ -755,7 +830,7 @@ def _ser(row: dict) -> dict:
     for k, v in list(out.items()):
         if isinstance(v, datetime):
             out[k] = v.isoformat()
-    for internal in ("embedding", "raw_memory", "search_tsv"):
+    for internal in ("embedding", "raw_memory", "search_tsv", "raw"):
         out.pop(internal, None)
     return out
 

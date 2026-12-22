@@ -13,7 +13,7 @@
  * Bump CACHE_VERSION whenever the shell asset list changes.
  */
 
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const CACHE_PREFIX = 'notetaker-shell-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 

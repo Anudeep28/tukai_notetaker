@@ -535,6 +535,7 @@
     searchResults: $id('searchResults'),
     notesRegion: $id('notesRegion'),
     tasksRegion: $id('tasksRegion'),
+    deviceRegion: $id('deviceRegion'),
     offlineBanner: $id('offlineBanner'),
     askForm: $id('askForm'),
     askInput: $id('askInput'),
@@ -575,6 +576,9 @@
   }
   function emptyTasks() {
     return { items: [], loaded: false, loading: false, error: null, actionError: null, busyIds: new Set(), seq: 0 };
+  }
+  function emptyDevice() {
+    return { health: null, loaded: false, loading: false, error: null, seq: 0 };
   }
   function emptyModal(seq = 0) {
     return {
@@ -625,6 +629,7 @@
     notes: emptyNotes(),
     search: emptySearch(),
     tasks: emptyTasks(),
+    device: emptyDevice(),
     modal: emptyModal(),
     record: emptyRecord(),
     text: emptyText(),
@@ -906,6 +911,8 @@
     els.searchResults.innerHTML = '';
     els.notesRegion.innerHTML = '';
     els.tasksRegion.innerHTML = '';
+    els.deviceRegion.innerHTML = '';
+    state.device = emptyDevice();
     els.askInput.value = '';
     renderAsk();
     updateAskControls();
@@ -945,6 +952,7 @@
       }
     } else if (state.view === 'tasks') {
       loadTasks();
+      loadDeviceHealth();
     }
   }
 
@@ -1444,6 +1452,74 @@
       }
     }
     els.tasksRegion.innerHTML = html;
+  }
+
+  // ── Device status card (telemetry the device pushes on each wake) ──
+  function relativeSeenLabel(date, now) {
+    const diffMs = now.getTime() - date.getTime();
+    if (!(diffMs >= 0)) return 'just now';
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins} min ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours} h ago`;
+    const days = Math.floor(hours / 24);
+    if (days < 7) return `${days} d ago`;
+    return MONTH_DAY_YEAR.format(date);
+  }
+
+  const WAKE_CAUSE_LABELS = {
+    timer: 'timer wake',
+    button: 'button wake',
+    power_on: 'power-on',
+    other: 'other',
+  };
+
+  function deviceCardHtml(health) {
+    if (!health) return '';
+    const seen = parseDate(health.received_utc);
+    const seenLabel = seen ? relativeSeenLabel(seen, new Date()) : 'unknown';
+    const bits = [];
+    if (health.battery_pct != null) bits.push(`Battery ${esc(health.battery_pct)}%`);
+    if (health.rssi != null) bits.push(`Wi-Fi ${esc(health.rssi)} dBm`);
+    if (health.firmware) bits.push(`Firmware ${esc(health.firmware)}`);
+    const wake = health.wake_cause ? (WAKE_CAUSE_LABELS[health.wake_cause] || health.wake_cause) : '';
+    return `<div class="card device-card">
+      <div class="device-card-head">
+        <span class="device-dot" aria-hidden="true"></span>
+        <span class="device-card-title">Device</span>
+        <span class="device-seen">seen ${esc(seenLabel)}</span>
+      </div>
+      ${bits.length ? `<div class="device-stats">${bits.map((part) => `<span class="device-stat">${part}</span>`).join('')}</div>` : ''}
+      ${wake ? `<div class="device-wake">Last wake: ${esc(wake)}</div>` : ''}
+    </div>`;
+  }
+
+  function renderDevice() {
+    const health = state.device.health;
+    els.deviceRegion.innerHTML = health ? deviceCardHtml(health) : '';
+  }
+
+  async function loadDeviceHealth() {
+    if (!state.token) return;
+    const epoch = state.epoch;
+    const seq = ++state.device.seq;
+    state.device.loading = true;
+    try {
+      const data = await apiJson('/api/device/health');
+      if (epoch !== state.epoch || seq !== state.device.seq) return;
+      state.device.health = data && data.health ? data.health : null;
+      state.device.loaded = true;
+      state.device.error = null;
+    } catch (err) {
+      if (epoch !== state.epoch || seq !== state.device.seq) return;
+      if (!err.isAuth) state.device.error = err.message || 'Couldn’t load device status.';
+    } finally {
+      if (epoch === state.epoch && seq === state.device.seq) {
+        state.device.loading = false;
+        renderDevice();
+      }
+    }
   }
 
   function focusFirstTaskSoon() {
@@ -3248,6 +3324,7 @@
       }
       case 'refresh-tasks':
         loadTasks();
+        loadDeviceHealth();
         break;
       case 'dismiss-tasks-error':
         state.tasks.actionError = null;

@@ -90,6 +90,7 @@ BASE_ENV: dict[str, str] = {
     "SCHEDULER_ENABLED": "false",
     "TELEGRAM_BOT_TOKEN": "",
     "TELEGRAM_CHAT_ID": "",
+    "DEVICE_UNACKED_AFTER_SECONDS": "300",
     "ELEVENLABS_API_KEY": "",
     "ELEVENLABS_API_KEY_TTS": "",
     "DEEPSEEK_API_KEY": "",

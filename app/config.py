@@ -89,6 +89,9 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     timezone: str = "Asia/Kolkata"
+    # Follow up on Telegram when a due reminder still has no device ack this
+    # many seconds after its due time (the device may be asleep/offline).
+    device_unacked_after_seconds: int = 300
 
     # --- tts (optional; device can read answers aloud) ---
     tts_enabled: bool = False
@@ -121,6 +124,8 @@ class Settings(BaseSettings):
             raise ValueError("dedupe/idempotency windows must not be negative")
         if self.login_max_attempts < 1 or self.login_window_seconds < 1:
             raise ValueError("login rate-limit settings must be positive")
+        if self.device_unacked_after_seconds < 0:
+            raise ValueError("DEVICE_UNACKED_AFTER_SECONDS must not be negative")
         origins = self.cors_origin_list
         if any(origin == "*" for origin in origins):
             raise ValueError(

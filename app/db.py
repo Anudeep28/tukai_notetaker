@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     recurrence      TEXT NOT NULL DEFAULT '',
     notified_at     TIMESTAMPTZ,
     device_notified_at TIMESTAMPTZ,
+    device_unacked_warned_at TIMESTAMPTZ,
     created_utc     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS tasks_due_idx ON tasks (due_utc)
@@ -82,6 +83,25 @@ CREATE TABLE IF NOT EXISTS settings_kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS device_health (
+    id                  BIGSERIAL PRIMARY KEY,
+    received_utc        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    firmware            TEXT NOT NULL DEFAULT '',
+    battery_pct         SMALLINT,
+    rssi                SMALLINT,
+    wake_cause          TEXT NOT NULL DEFAULT '',
+    wake_cause_code     INTEGER,
+    next_reminder       TIMESTAMPTZ,
+    sleep_next_reminder TIMESTAMPTZ,
+    sleep_wait_sec      INTEGER,
+    sleep_arm           TEXT NOT NULL DEFAULT '',
+    free_heap           INTEGER,
+    uptime_ms           BIGINT,
+    raw                 JSONB
+);
+CREATE INDEX IF NOT EXISTS device_health_received_idx
+    ON device_health (received_utc DESC);
 """
 
 # Public note columns (never expose the embedding, raw model output or tsvector).
@@ -168,6 +188,10 @@ async def init_db() -> None:
             await cur.execute(
                 "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
                 "recurrence TEXT NOT NULL DEFAULT ''"
+            )
+            await cur.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
+                "device_unacked_warned_at TIMESTAMPTZ"
             )
         await conn.commit()
     finally:
@@ -488,6 +512,10 @@ async def update_task(task_id: int, fields: dict[str, Any]) -> bool:
             raise ValueError(f"unsupported task field: {name}")
         sets.append(f"{column} = %s")
         params.append(value)
+    if "due_utc" in fields:
+        # A moved due time is a fresh delivery window: re-arm the device
+        # watchdog so an unacked new time can be warned about again.
+        sets.append("device_unacked_warned_at = NULL")
     if not sets:
         return False
     params.append(task_id)
@@ -613,6 +641,91 @@ async def mark_device_notified(task_id: int) -> bool:
     return row is not None
 
 
+async def unacked_device_reminders(min_age_seconds: int, limit: int = 20):
+    """Due reminders still not acked by the device after the grace period.
+
+    Only tasks whose Telegram notification is at least the grace period old are
+    considered: the watchdog is a follow-up to a notification the user already
+    received, never a second "first" message. The sentinel column keeps it from
+    firing twice for the same due time.
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT t.id, t.title, t.type, t.due_utc, t.recurrence,
+                       n.title AS note_title, n.summary AS note_summary
+                FROM tasks t JOIN notes n ON n.id = t.note_id
+                WHERE t.status = 'open'
+                  AND t.due_utc IS NOT NULL
+                  AND t.notified_at IS NOT NULL
+                  AND t.device_notified_at IS NULL
+                  AND t.device_unacked_warned_at IS NULL
+                  AND t.due_utc <= now() - (%s * interval '1 second')
+                  AND t.notified_at <= now() - (%s * interval '1 second')
+                ORDER BY t.due_utc ASC, t.id ASC
+                LIMIT %s
+                """,
+                (min_age_seconds, min_age_seconds, limit),
+            )
+            return await cur.fetchall()
+
+
+async def mark_device_unacked_warned(task_id: int) -> bool:
+    """Record that the Telegram 'device hasn't picked it up' follow-up was sent."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE tasks SET device_unacked_warned_at = now() "
+                "WHERE id = %s AND device_unacked_warned_at IS NULL RETURNING id",
+                (task_id,),
+            )
+            row = await cur.fetchone()
+        await conn.commit()
+    return row is not None
+
+
+async def insert_device_health(fields: dict[str, Any]) -> int:
+    """Store one device health snapshot (one row per wake)."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO device_health
+                    (firmware, battery_pct, rssi, wake_cause, wake_cause_code,
+                     next_reminder, sleep_next_reminder, sleep_wait_sec, sleep_arm,
+                     free_heap, uptime_ms, raw)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                RETURNING id
+                """,
+                (
+                    fields.get("firmware") or "",
+                    fields.get("battery_pct"),
+                    fields.get("rssi"),
+                    fields.get("wake_cause") or "",
+                    fields.get("wake_cause_code"),
+                    fields.get("next_reminder"),
+                    fields.get("sleep_next_reminder"),
+                    fields.get("sleep_wait_sec"),
+                    fields.get("sleep_arm") or "",
+                    fields.get("free_heap"),
+                    fields.get("uptime_ms"),
+                    json.dumps(fields.get("raw") or {}),
+                ),
+            )
+            row = await cur.fetchone()
+        await conn.commit()
+    return row["id"]
+
+
+async def latest_device_health():
+    """Most recent device health snapshot, or None before the first wake."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT * FROM device_health ORDER BY id DESC LIMIT 1")
+            return await cur.fetchone()
+
+
 async def complete_occurrence(
     task_id: int,
     *,
@@ -683,7 +796,8 @@ async def snooze_task(task_id: int, due_utc: datetime) -> bool:
                     date_precision = 'time',
                     status = 'open',
                     notified_at = NULL,
-                    device_notified_at = NULL
+                    device_notified_at = NULL,
+                    device_unacked_warned_at = NULL
                 WHERE id = %s AND status = 'open'
                 """,
                 (due_utc, task_id),

@@ -494,6 +494,15 @@ button { -webkit-tap-highlight-color: transparent; }
     var(--panel);
 }
 
+/* ── Device status card ─────────────────────────────────────── */
+.device-card { padding: 11px 14px; }
+.device-card-head { display: flex; align-items: center; gap: 8px; }
+.device-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); flex: none; }
+.device-card-title { font-size: 12.5px; font-weight: 660; letter-spacing: .01em; text-transform: uppercase; color: var(--fg-soft); }
+.device-seen { margin-left: auto; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.device-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 7px; color: var(--fg-soft); font-size: 12.5px; }
+.device-wake { margin-top: 4px; color: var(--muted); font-size: 11.5px; }
+
 /* ── Note cards ─────────────────────────────────────────────── */
 .note-card {
   cursor: pointer;

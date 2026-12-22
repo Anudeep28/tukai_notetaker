@@ -125,6 +125,7 @@ All variables go in `.env` (see `.env.example`). The important ones:
 | `ELEVENLABS_VOICE_ID` | no | ElevenLabs voice id for TTS |
 | `TTS_ENABLED` | no | `true` to enable `/v1/audio/speech` (default `false` → 204) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | push due reminders to Telegram; if unset, dispatch is a no-op |
+| `DEVICE_UNACKED_AFTER_SECONDS` | no | Telegram follow-up when a due reminder still has no device ack after this many seconds (default 300) |
 | `TIMEZONE` | no | IANA timezone used for reminder times (default `Asia/Kolkata`) |
 | `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL` | no | default `deepseek-chat`, `https://api.deepseek.com` |
 | `ELEVENLABS_STT_MODEL`, `ELEVENLABS_TTS_MODEL` | no | defaults `scribe_v1`, `eleven_flash_v2_5` |
@@ -146,6 +147,7 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `POST /v1/audio/speech` | TTS (ElevenLabs PCM 24 kHz mono s16le). Returns `204` when `TTS_ENABLED=false`. |
 | `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer (includes the next occurrence of pending recurring tasks) |
 | `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed; recurring tasks advance to the next open occurrence |
+| `POST /api/device/health` | Device pushes a health snapshot on every wake (`firmware`, `batteryPct`, `rssi`, `wakeCause`, `wakeCauseCode`, `nextReminderEpoch`, `sleepWaitSec`, `sleepArm`, `sleepNextReminderEpoch`, `freeHeap`, `uptimeMs`); lenient, unknown/missing fields are ignored |
 
 ### Web app — `Authorization: Bearer <token from POST /api/login>`
 
@@ -163,6 +165,7 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `POST /api/tasks/{id}/done` | Mark a task done (legacy; recurring tasks also return `nextTask`) |
 | `GET /api/tasks/due` | Due, not-yet-notified tasks |
 | `POST /api/ask` | Grounded question answering (`{question}`) → `{answer, action, taskIds, found, sourceNoteIds, sources}`; citations/tasks validated against retrieved notes/tasks |
+| `GET /api/device/health` | Latest device health snapshot for the PWA Device card (`{health}` or `{health: null}` before the first wake) |
 | `GET /api/search?q=&limit=` | Hybrid keyword + semantic search; returns `{notes, mode}` where mode is `"hybrid"` or `"keyword"`; results include tasks |
 | `POST /api/ingest` | Upload audio from the web → STT → classify → store; upload cap + idempotency |
 | `POST /api/notes/text` | Quick text capture (`{text}`); idempotent |
@@ -183,6 +186,12 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 - Date-only tasks are normalised to `DEFAULT_REMINDER_HOUR` in local time. Recurring tasks with no date get their first occurrence at the next interval boundary at that hour.
 - Tasks carry a `confidence` (0–100). The Reminders UI puts dated tasks below 70 into a **Needs review** section with their original wording; **Looks right** sets confidence to 100. The task PATCH API accepts `confidence` too.
 - `GET /api/reminders/pending` keeps its device-facing shape; `nextDueUtc` now also considers the next occurrence of currently pending recurring reminders, so the ESP32's RTC wake timer keeps ticking across repeats.
+
+### Device health & unacked-reminder watchdog
+
+- The firmware posts `POST /api/device/health` on every wake (firmware version, battery %, Wi-Fi RSSI, wake cause, last sleep decision: target, wait seconds, timer-arm result, free heap, uptime). The latest row is shown in the PWA Reminders view as a **Device** card (last seen / battery / firmware / last wake).
+- If a due reminder was pushed to Telegram but still has no `device_notified_at` acknowledgement `DEVICE_UNACKED_AFTER_SECONDS` after its due time, the scheduler sends ONE Telegram follow-up ("device hasn't picked it up yet") and records `tasks.device_unacked_warned_at`. Changing a task's due time or snoozing re-arms the watchdog.
+- `device_health` holds one row per wake; `tasks.device_unacked_warned_at` is added automatically on startup.
 
 ### Grounded Ask
 
