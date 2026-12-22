@@ -735,6 +735,43 @@ async def api_reminder_delivered(task_id: int):
     return {"ok": True, "id": task_id}
 
 
+@app.post("/api/reminders/{task_id}/snooze", dependencies=[Depends(device_auth)])
+async def api_reminder_snooze(task_id: int, request: Request):
+    """Device-side snooze from the reminder screen (REC button; +10 min default).
+
+    Same semantics as the web snooze: moves due_utc forward, sets precision
+    'time' and clears both notification channels plus the watchdog sentinel.
+    The device then re-reads `nextDueUtc` from /api/reminders/pending to arm
+    its wake timer for the new time.
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    minutes = 10
+    if isinstance(payload, dict) and payload.get("minutes") is not None:
+        try:
+            minutes = int(payload["minutes"])
+        except (TypeError, ValueError):
+            _http_error(422, "minutes must be an integer")
+    if not (1 <= minutes <= 43_200):
+        _http_error(422, "minutes must be between 1 and 43200")
+
+    existing = await db.get_task(task_id)
+    if existing is None:
+        _http_error(404, "task not found", "not_found")
+    if existing["status"] != "open":
+        _http_error(409, "task is already done", "conflict")
+
+    due = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    ok = await db.snooze_task(task_id, due)
+    if not ok:
+        _http_error(409, "task is no longer open", "conflict")
+    task = await db.get_task(task_id)
+    log.info("[device] snooze #%s +%s min -> %s", task_id, minutes, _iso_z(task["due_utc"]))
+    return {"ok": True, "id": task_id, "dueUtc": _iso_z(task["due_utc"])}
+
+
 # ─────────────── device health telemetry (ESP32 push) ───────────────
 # The firmware posts a small snapshot on every wake (firmware, battery, RSSI,
 # wake cause, last sleep decision). Web-auth reads the latest one for the

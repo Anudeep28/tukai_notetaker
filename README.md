@@ -147,6 +147,7 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `POST /v1/audio/speech` | TTS (ElevenLabs PCM 24 kHz mono s16le). Returns `204` when `TTS_ENABLED=false`. |
 | `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer (includes the next occurrence of pending recurring tasks) |
 | `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed; recurring tasks advance to the next open occurrence |
+| `POST /api/reminders/{id}/snooze` | Device-side snooze from the reminder screen (REC button; optional `{minutes}`, default 10): moves `due_utc` forward, clears both notification channels and the watchdog sentinel |
 | `POST /api/device/health` | Device pushes a health snapshot on every wake (`firmware`, `batteryPct`, `rssi`, `wakeCause`, `wakeCauseCode`, `nextReminderEpoch`, `sleepWaitSec`, `sleepArm`, `sleepNextReminderEpoch`, `freeHeap`, `uptimeMs`); lenient, unknown/missing fields are ignored |
 
 ### Web app — `Authorization: Bearer <token from POST /api/login>`
@@ -192,6 +193,10 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 - The firmware posts `POST /api/device/health` on every wake (firmware version, battery %, Wi-Fi RSSI, wake cause, last sleep decision: target, wait seconds, timer-arm result, free heap, uptime). The latest row is shown in the PWA Reminders view as a **Device** card (last seen / battery / firmware / last wake).
 - If a due reminder was pushed to Telegram but still has no `device_notified_at` acknowledgement `DEVICE_UNACKED_AFTER_SECONDS` after its due time, the scheduler sends ONE Telegram follow-up ("device hasn't picked it up yet") and records `tasks.device_unacked_warned_at`. Changing a task's due time or snoozing re-arms the watchdog.
 - `device_health` holds one row per wake; `tasks.device_unacked_warned_at` is added automatically on startup.
+
+### Device reminder controls (snooze / dismiss)
+
+- On the REMINDER screen: **REC** (upper button) = snooze 10 min → `POST /api/reminders/{id}/snooze` (device auth), the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
 
 ### Grounded Ask
 
