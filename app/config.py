@@ -1,6 +1,7 @@
 """Configuration — all via environment, no hardcoded secrets."""
 import os
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -129,6 +130,12 @@ class Settings(BaseSettings):
             raise ValueError("login rate-limit settings must be positive")
         if self.device_unacked_after_seconds < 1:
             raise ValueError("DEVICE_UNACKED_AFTER_SECONDS must be at least 1 second")
+        try:
+            ZoneInfo(self.timezone)
+        except Exception as exc:
+            raise ValueError(
+                "TIMEZONE must be a valid IANA timezone, e.g. Asia/Kolkata"
+            ) from exc
         origins = self.cors_origin_list
         if any(origin == "*" for origin in origins):
             raise ValueError(

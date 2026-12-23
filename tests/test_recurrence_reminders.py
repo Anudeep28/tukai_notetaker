@@ -1,7 +1,8 @@
 """Sprint 2 reminder-channel tests: device ack, nextDueUtc, Telegram scheduler.
 
 Covers tmp/sprint2-contract.md §1 recurrence rules for the reminder channels:
-  * GET /api/reminders/pending: payload shape unchanged (old keys only),
+  * GET /api/reminders/pending: old keys preserved, plus additive
+    timezone/utcOffsetMinutes; reminder items keep the old shape;
     nextDueUtc = min(DB next future open due, next occurrence of pending
     recurring tasks)
   * POST /api/reminders/{id}/delivered: non-recurring unchanged; recurring
@@ -24,7 +25,11 @@ import verify_helpers as vh
 
 RULES = ["daily", "weekdays", "weekly", "monthly"]
 REMINDER_ITEM_KEYS = {"id", "title", "type", "datePrecision", "dueUtc", "originalTime", "say"}
-REMINDER_PAYLOAD_KEYS = {"count", "reminders", "nextDueUtc"}
+# Sprint 2's three keys plus the additive server timezone/offset that lets the
+# firmware follow the server's TIMEZONE. Older firmware ignores the extras.
+REMINDER_PAYLOAD_KEYS = {
+    "count", "reminders", "nextDueUtc", "timezone", "utcOffsetMinutes",
+}
 
 
 def _headers(client):

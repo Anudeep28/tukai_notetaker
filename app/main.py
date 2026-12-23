@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NoReturn
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -191,6 +192,28 @@ def _iso_z(value: datetime | None) -> str | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _device_time_context() -> dict[str, Any]:
+    """Server timezone + current UTC offset, sent with device payloads.
+
+    The device keeps its RTC, NTP and wake math in UTC and only needs the
+    server's offset for local display. Sending it with each wake lets the
+    firmware follow TIMEZONE without a rebuild; older firmware ignores the
+    additive fields and keeps its built-in default.
+    """
+    settings = get_settings()
+    try:
+        tz = ZoneInfo(settings.timezone)
+        tz_name = settings.timezone
+    except Exception:
+        tz = timezone.utc
+        tz_name = "UTC"
+    offset = datetime.now(tz).utcoffset() or timedelta(0)
+    return {
+        "timezone": tz_name,
+        "utcOffsetMinutes": int(round(offset.total_seconds() / 60)),
+    }
 
 
 # ─────────────────── OpenAI-compatible shim ───────────────────
@@ -720,11 +743,13 @@ async def api_reminders_pending(limit: int = 20):
     # should be their *next* occurrence, not the already-due current one.
     nxt = await db.next_due_for_device()
     nxt = tasks.next_due_for_pending(nxt, rows, get_settings().timezone)
-    return {
+    payload = {
         "count": len(out),
         "reminders": out,
         "nextDueUtc": _iso_z(nxt),
     }
+    payload.update(_device_time_context())
+    return payload
 
 
 @app.post("/api/reminders/{task_id}/delivered", dependencies=[Depends(device_auth)])
@@ -877,7 +902,9 @@ async def api_device_health_report(request: Request):
         fields["wake_cause"], fields["wake_cause_code"],
         fields["sleep_wait_sec"], fields["sleep_arm"],
     )
-    return {"ok": True, "id": health_id}
+    payload = {"ok": True, "id": health_id}
+    payload.update(_device_time_context())
+    return payload
 
 
 @app.get("/api/device/health", dependencies=[Depends(web_auth)])

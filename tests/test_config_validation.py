@@ -127,6 +127,25 @@ def test_env_example_documents_sprint1_settings():
         assert key in text, f".env.example does not document {key.rstrip('=')}"
 
 
+def test_timezone_accepts_valid_iana_names(set_env):
+    for tz in ("Asia/Kolkata", "Asia/Kathmandu", "America/New_York"):
+        set_env(TIMEZONE=tz)
+        assert _get_settings_or_raise().timezone == tz
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["Not/AZone", "IST", "Mars/Olympus"],
+    ids=["unknown-area", "not-iana", "unknown-planet"],
+)
+def test_invalid_timezone_rejected(monkeypatch, bad_value):
+    monkeypatch.setenv("TIMEZONE", bad_value)
+    vh.clear_settings_cache()
+    with pytest.raises(Exception) as excinfo:
+        _get_settings_or_raise()
+    vh.assert_config_error(excinfo.value)
+
+
 def test_device_unacked_after_seconds_env_and_validation(monkeypatch, set_env):
     monkeypatch.delenv("DEVICE_UNACKED_AFTER_SECONDS", raising=False)
     vh.clear_settings_cache()

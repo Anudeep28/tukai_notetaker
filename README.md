@@ -126,7 +126,7 @@ All variables go in `.env` (see `.env.example`). The important ones:
 | `TTS_ENABLED` | no | `true` to enable `/v1/audio/speech` (default `false` → 204) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | push due reminders to Telegram; if unset, dispatch is a no-op |
 | `DEVICE_UNACKED_AFTER_SECONDS` | no | Telegram follow-up when a due, open (non-recurring) reminder still has no device ack after this many seconds (default 300, minimum 1; requires Telegram) |
-| `TIMEZONE` | no | IANA timezone used for reminder times (default `Asia/Kolkata`) |
+| `TIMEZONE` | no | IANA timezone for reminder times and the offset sent to the device for its clock (default `Asia/Kolkata`) |
 | `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL` | no | default `deepseek-chat`, `https://api.deepseek.com` |
 | `ELEVENLABS_STT_MODEL`, `ELEVENLABS_TTS_MODEL` | no | defaults `scribe_v1`, `eleven_flash_v2_5` |
 | `EMBEDDING_MODEL`, `EMBEDDING_DIM` | no | defaults `sentence-transformers/all-MiniLM-L6-v2`, `256` |
@@ -146,10 +146,10 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `POST /v1/responses` | OpenAI Responses-style envelope. The device sends a JSON schema in `text.format`; if `name == "pala_action_response"` the backend answers an Ask question (`{answer, action, taskIds, found, sourceNoteIds}`), now with relevant server notes/tasks added as context (response contract and returned ids unchanged); otherwise it classifies the transcript into a memory, embeds it and stores a note (`recurrence` is stored server-side but stripped from the device-visible task objects). Returns `status=completed` with the JSON as `output_text`. Content-hash/explicit-key idempotent. |
 | `POST /v1/embeddings` | 256-dim embedding of the input (local MiniLM, truncated + L2-normalised). Contract unchanged for firmware. |
 | `POST /v1/audio/speech` | TTS (ElevenLabs PCM 24 kHz mono s16le). Returns `204` when `TTS_ENABLED=false`. |
-| `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer (includes the next occurrence of pending recurring tasks) |
+| `GET /api/reminders/pending` | Due reminders not yet shown on the device, plus `nextDueUtc` for the device's wake timer (includes the next occurrence of pending recurring tasks), `timezone` and `utcOffsetMinutes` for the device's local clock |
 | `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed; recurring tasks advance to the next open occurrence |
 | `POST /api/reminders/{id}/snooze` | Device-side snooze from the reminder screen (REC button; optional `{minutes}`, default 10): moves `due_utc` forward, clears both notification channels and the watchdog sentinel |
-| `POST /api/device/health` | Device pushes a health snapshot on every wake (`firmware`, `batteryPct`, `rssi`, `wakeCause`, `wakeCauseCode`, `nextReminderEpoch`, `sleepWaitSec`, `sleepArm`, `sleepNextReminderEpoch`, `freeHeap`, `uptimeMs`); lenient, unknown/missing fields are ignored |
+| `POST /api/device/health` | Device pushes a health snapshot on every wake (`firmware`, `batteryPct`, `rssi`, `wakeCause`, `wakeCauseCode`, `nextReminderEpoch`, `sleepWaitSec`, `sleepArm`, `sleepNextReminderEpoch`, `freeHeap`, `uptimeMs`); lenient, unknown/missing fields are ignored. Response: `{ok, id, timezone, utcOffsetMinutes}` |
 | `GET /api/firmware/latest` | OTA manifest from `<FIRMWARE_OTA_DIR>/latest.json` plus computed `size`, `sha256`, `md5` and the download `url`; 404 until a build is published |
 | `GET /api/firmware/download/{name}` | OTA firmware image (`.bin` names only, no path separators) |
 
@@ -202,6 +202,12 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 ### Device reminder controls (snooze / dismiss)
 
 - On the REMINDER screen: **REC** (upper button) = snooze → `POST /api/reminders/{id}/snooze` (device auth) — a tap sends 10 min, holding REC (~0.6 s) sends 30 min; the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
+
+### Time zones and the device clock
+
+- The backend standard is **UTC** for storage and wire data (`dueUtc`, `nextDueUtc`, health epochs). `TIMEZONE` (default `Asia/Kolkata`) is the local zone used for date-only default times, recurrence wall-clock rules, Telegram reminders and watchdog text. It is validated as an IANA name at startup.
+- `GET /api/reminders/pending` and the `POST /api/device/health` response also return `timezone` and `utcOffsetMinutes` (the server's current offset). Firmware rc47+ stores that offset and uses it for all local display, so the e-paper clock/agenda follow the server without a rebuild; older firmware ignores the additive fields and keeps its built-in IST default. RTC, NTP, wake timers and health epochs stay UTC on the device.
+- The PWA displays in the browser's local timezone. After changing `TIMEZONE`, restart the server and let the device wake once (reminder check or health report) to pick up the new offset. For DST zones, the current offset is sent; a clock crossing a DST change updates on the next sync.
 
 ### Firmware OTA updates
 
