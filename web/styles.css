@@ -503,6 +503,14 @@ button { -webkit-tap-highlight-color: transparent; }
 .device-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 7px; color: var(--fg-soft); font-size: 12.5px; }
 .device-wake { margin-top: 4px; color: var(--muted); font-size: 11.5px; }
 
+/* ── Device wake-history table (device.js) ─────────────────── */
+.device-history { padding: 11px 14px; }
+.device-history-wrap { overflow-x: auto; margin-top: 8px; }
+.device-history-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.device-history-table th { text-align: left; color: var(--muted); font-weight: 560; font-size: 11px; text-transform: uppercase; letter-spacing: .02em; padding: 0 8px 4px 0; white-space: nowrap; }
+.device-history-table td { padding: 4px 8px 4px 0; color: var(--fg-soft); white-space: nowrap; border-top: 1px solid var(--line); }
+.device-history-table tr:first-child td { border-top: none; }
+
 /* ── Note cards ─────────────────────────────────────────────── */
 .note-card {
   cursor: pointer;

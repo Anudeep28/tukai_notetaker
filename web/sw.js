@@ -13,13 +13,14 @@
  * Bump CACHE_VERSION whenever the shell asset list changes.
  */
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE_PREFIX = 'notetaker-shell-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 
 const PRECACHE_URLS = [
   '/',
   '/index.html',
+  '/device.js',
   '/app.js',
   '/styles.css',
   '/manifest.json',

@@ -131,6 +131,7 @@ All variables go in `.env` (see `.env.example`). The important ones:
 | `ELEVENLABS_STT_MODEL`, `ELEVENLABS_TTS_MODEL` | no | defaults `scribe_v1`, `eleven_flash_v2_5` |
 | `EMBEDDING_MODEL`, `EMBEDDING_DIM` | no | defaults `sentence-transformers/all-MiniLM-L6-v2`, `256` |
 | `PUBLIC_BASE_URL` | no | informational |
+| `FIRMWARE_OTA_DIR` | no | directory holding OTA firmware images + `latest.json` (default `firmware/ota`; mounted at `/srv/firmware/ota` in the container) |
 
 Secrets are read once at startup (`get_settings()` is cached and compose reads `env_file` at container creation), so after editing `.env` run
 `docker compose up -d --force-recreate notetaker` — a plain `restart` keeps the old environment. See `docs/ROTATING-KEYS.md`.
@@ -149,6 +150,8 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `POST /api/reminders/{id}/delivered` | Device acknowledges that a reminder was displayed; recurring tasks advance to the next open occurrence |
 | `POST /api/reminders/{id}/snooze` | Device-side snooze from the reminder screen (REC button; optional `{minutes}`, default 10): moves `due_utc` forward, clears both notification channels and the watchdog sentinel |
 | `POST /api/device/health` | Device pushes a health snapshot on every wake (`firmware`, `batteryPct`, `rssi`, `wakeCause`, `wakeCauseCode`, `nextReminderEpoch`, `sleepWaitSec`, `sleepArm`, `sleepNextReminderEpoch`, `freeHeap`, `uptimeMs`); lenient, unknown/missing fields are ignored |
+| `GET /api/firmware/latest` | OTA manifest from `<FIRMWARE_OTA_DIR>/latest.json` plus computed `size`, `sha256`, `md5` and the download `url`; 404 until a build is published |
+| `GET /api/firmware/download/{name}` | OTA firmware image (`.bin` names only, no path separators) |
 
 ### Web app — `Authorization: Bearer <token from POST /api/login>`
 
@@ -167,6 +170,7 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 | `GET /api/tasks/due` | Due, not-yet-notified tasks |
 | `POST /api/ask` | Grounded question answering (`{question}`) → `{answer, action, taskIds, found, sourceNoteIds, sources}`; citations/tasks validated against retrieved notes/tasks |
 | `GET /api/device/health` | Latest device health snapshot for the PWA Device card (`{health}` or `{health: null}` before the first wake) |
+| `GET /api/device/health/history?limit=` | Recent wake snapshots, newest first (`{items}`, default 20, clamped 1–100) for the PWA Recent wakes table |
 | `GET /api/search?q=&limit=` | Hybrid keyword + semantic search; returns `{notes, mode}` where mode is `"hybrid"` or `"keyword"`; results include tasks |
 | `POST /api/ingest` | Upload audio from the web → STT → classify → store; upload cap + idempotency |
 | `POST /api/notes/text` | Quick text capture (`{text}`); idempotent |
@@ -190,14 +194,20 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 
 ### Device health & unacked-reminder watchdog
 
-- The firmware posts `POST /api/device/health` on every wake (firmware version, battery %, Wi-Fi RSSI, wake cause, last sleep decision: target, wait seconds, timer-arm result, free heap, uptime). The latest row is shown in the PWA Reminders view as a **Device** card (last seen / battery / firmware / last wake).
+- The firmware posts `POST /api/device/health` on every wake (firmware version, battery %, Wi-Fi RSSI, wake cause, last sleep decision: target, wait seconds, timer-arm result, free heap, uptime). The latest row is shown in the PWA Reminders view as a **Device** card (last seen / battery / firmware / last wake); below it a **Recent wakes** table lists the last 12 snapshots (`GET /api/device/health/history?limit=12`). Its rendering lives in `web/device.js` (`window.NTDevice`), split out of `app.js`.
 - If a due, open (non-recurring) reminder was pushed to Telegram but still has no `device_notified_at` acknowledgement `DEVICE_UNACKED_AFTER_SECONDS` after its due time, the scheduler sends ONE Telegram follow-up ("device hasn't picked it up yet") and records `tasks.device_unacked_warned_at`. Changing a task's due time to a different instant clears both delivery channels and re-arms the whole delivery window (a same-value `PATCH dueUtc` does not reset delivery state, so it cannot duplicate reminders); snoozing does the same.
 - Recurring occurrences delivered to Telegram are closed and advanced to the next occurrence (see Recurring reminders), so they are not watchdog-eligible: the device pulls the next occurrence when it is due, and no "device hasn't picked it up" follow-up is sent for the advanced occurrence. With Telegram enabled, the first channel to handle an occurrence also advances it.
 - `device_health` holds one row per wake (no automatic pruning); `tasks.device_unacked_warned_at` is added automatically on startup.
 
 ### Device reminder controls (snooze / dismiss)
 
-- On the REMINDER screen: **REC** (upper button) = snooze 10 min → `POST /api/reminders/{id}/snooze` (device auth), the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
+- On the REMINDER screen: **REC** (upper button) = snooze → `POST /api/reminders/{id}/snooze` (device auth) — a tap sends 10 min, holding REC (~0.6 s) sends 30 min; the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
+
+### Firmware OTA updates
+
+- After each wake (Wi-Fi up, battery ≥ 30 %, no reminder screen pending) the firmware calls `GET /api/firmware/latest` with the device token. The manifest is `<FIRMWARE_OTA_DIR>/latest.json` (`{"version": "2.0.0-rc45", "file": "pala_note-2.0.0-rc45.bin", "notes": "…"}`); the server adds `size`, `sha256`, `md5` (computed from the file when absent) and the `url` of `GET /api/firmware/download/{name}`.
+- If `version` differs from the firmware's compiled `PALA_NOTE_VERSION`, the device downloads the image over HTTPS, verifies the MD5, flashes the inactive OTA slot and reboots into it (a failed boot falls back to the other slot). Pointing `latest.json` at an older file is the rollback path.
+- Images live in `FIRMWARE_OTA_DIR` (`firmware/ota` by default) on the host and are mounted read-only at `/srv/firmware/ota` by `docker-compose.yml`, so publishing a build needs no container rebuild. See `firmware/ota/README.md` for the publishing steps.
 
 ### Grounded Ask
 

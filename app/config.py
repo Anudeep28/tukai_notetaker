@@ -73,6 +73,9 @@ class Settings(BaseSettings):
 
     # --- server ---
     public_base_url: str = "http://127.0.0.1:8099"
+    # directory holding OTA firmware images + latest.json manifest (relative to
+    # the app root, or absolute)
+    firmware_ota_dir: str = "firmware/ota"
     # token the ESP32 sends as its bearer; must be >=10 chars (firmware check)
     device_token: str = ""
     # webapp session password (simple gate for now)

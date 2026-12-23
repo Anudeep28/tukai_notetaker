@@ -886,6 +886,90 @@ async def api_device_health_latest():
     return {"health": _ser(row) if row is not None else None}
 
 
+@app.get("/api/device/health/history", dependencies=[Depends(web_auth)])
+async def api_device_health_history(limit: int = 20):
+    """Recent wake snapshots, newest first (the PWA history table)."""
+    rows = await db.device_health_history(min(max(limit, 1), 100))
+    return {"items": [_ser(row) for row in rows]}
+
+
+# ─────────────── firmware OTA (device self-update) ───────────────
+
+_OTA_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.bin$")
+
+
+def _ota_dir() -> Path:
+    base = Path(get_settings().firmware_ota_dir)
+    if not base.is_absolute():
+        base = Path(__file__).resolve().parent.parent / base
+    return base
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_md5(path: Path) -> str:
+    # The ESP32 HTTPUpdate client verifies the image against an MD5; the
+    # sha256 stays the authoritative value for anything else.
+    digest = hashlib.md5()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@app.get("/api/firmware/latest", dependencies=[Depends(device_auth)])
+async def api_firmware_latest():
+    """Latest OTA firmware manifest (the device checks this after each wake).
+
+    Reads <firmware_ota_dir>/latest.json:
+        {"version": "2.0.0-rc44", "file": "pala_note-2.0.0-rc44.bin",
+         "sha256": "…", "notes": "…"}
+    `sha256` is computed from the file when the manifest omits it.
+    """
+    manifest_path = _ota_dir() / "latest.json"
+    if not manifest_path.is_file():
+        _http_error(404, "no firmware published", "not_found")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _http_error(500, "firmware manifest unreadable")
+    if not isinstance(manifest, dict):
+        _http_error(500, "firmware manifest invalid")
+    version = str(manifest.get("version") or "").strip()
+    name = str(manifest.get("file") or "").strip()
+    if not version or not _OTA_FILE_RE.fullmatch(name):
+        _http_error(500, "firmware manifest invalid")
+    blob = _ota_dir() / name
+    if not blob.is_file():
+        _http_error(404, "firmware file missing", "not_found")
+    return {
+        "version": version,
+        "file": name,
+        "size": blob.stat().st_size,
+        "sha256": str(manifest.get("sha256") or "").strip() or _file_sha256(blob),
+        "md5": str(manifest.get("md5") or "").strip() or _file_md5(blob),
+        "url": f"/api/firmware/download/{name}",
+        "notes": str(manifest.get("notes") or ""),
+    }
+
+
+@app.get("/api/firmware/download/{name}", dependencies=[Depends(device_auth)])
+async def api_firmware_download(name: str):
+    """Serve a published firmware image (device-token gated)."""
+    if not _OTA_FILE_RE.fullmatch(name):
+        _http_error(404, "firmware not found", "not_found")
+    blob = _ota_dir() / name
+    if not blob.is_file():
+        _http_error(404, "firmware not found", "not_found")
+    return FileResponse(blob, media_type="application/octet-stream", filename=name)
+
+
 @app.get("/share", include_in_schema=False)
 @app.get("/share/", include_in_schema=False)
 async def share_page():

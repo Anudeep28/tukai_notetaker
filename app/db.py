@@ -748,6 +748,16 @@ async def latest_device_health():
             return await cur.fetchone()
 
 
+async def device_health_history(limit: int = 20):
+    """Recent device health snapshots, newest first (PWA history table)."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT * FROM device_health ORDER BY id DESC LIMIT %s", (limit,)
+            )
+            return list(await cur.fetchall())
+
+
 async def complete_occurrence(
     task_id: int,
     *,
