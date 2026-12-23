@@ -28,7 +28,8 @@ REMINDER_ITEM_KEYS = {"id", "title", "type", "datePrecision", "dueUtc", "origina
 # Sprint 2's three keys plus the additive server timezone/offset that lets the
 # firmware follow the server's TIMEZONE. Older firmware ignores the extras.
 REMINDER_PAYLOAD_KEYS = {
-    "count", "reminders", "nextDueUtc", "timezone", "utcOffsetMinutes",
+    "count", "reminders", "nextDueUtc", "nextId", "nextTitle",
+    "timezone", "utcOffsetMinutes",
 }
 
 

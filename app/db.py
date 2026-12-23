@@ -623,6 +623,30 @@ async def pending_for_device(limit: int = 20):
             return await cur.fetchall()
 
 
+async def next_due_task_for_device():
+    """Earliest future due task not yet handed to the device, with id/title.
+
+    Same filter as `next_due_for_device`; used to tell the device what its
+    next wake is about so it can show the reminder before any network call.
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id, title, due_utc
+                FROM tasks
+                WHERE status = 'open'
+                  AND due_utc IS NOT NULL
+                  AND device_notified_at IS NULL
+                  AND due_utc > now()
+                ORDER BY due_utc ASC, id ASC
+                LIMIT 1
+                """
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
 async def next_due_for_device():
     """Earliest future due task not yet handed to the device (wake timer)."""
     async with get_conn() as conn:

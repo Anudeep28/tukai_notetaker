@@ -27,6 +27,34 @@ def next_due_for_pending(
     return next_due
 
 
+def next_due_and_task(
+    db_next_row: dict[str, Any] | None,
+    pending_rows: list[dict[str, Any]],
+    timezone_name: str,
+) -> tuple[datetime | None, int | None, str]:
+    """Earliest future due time plus the id/title of the task behind it.
+
+    The device caches nextTitle/nextId so a due wake can draw the reminder
+    locally before any network call. A pending recurring reminder's next
+    occurrence is the target here when it is earlier than the DB's earliest
+    future task (same rule as next_due_for_pending).
+    """
+    next_due: datetime | None = db_next_row["due_utc"] if db_next_row else None
+    next_id: int | None = int(db_next_row["id"]) if db_next_row else None
+    next_title = str(db_next_row.get("title") or "") if db_next_row else ""
+    for row in pending_rows:
+        if not row.get("recurrence") or row.get("due_utc") is None:
+            continue
+        candidate = next_occurrence(
+            row["due_utc"], row["recurrence"], timezone_name=timezone_name
+        )
+        if candidate is not None and (next_due is None or candidate < next_due):
+            next_due = candidate
+            next_id = int(row["id"])
+            next_title = str(row.get("title") or "")
+    return next_due, next_id, next_title
+
+
 async def mark_done(task_id: int) -> dict[str, Any] | None:
     """Mark a task done; for recurring tasks create the next open occurrence.
 

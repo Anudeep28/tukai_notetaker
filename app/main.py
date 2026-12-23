@@ -741,12 +741,16 @@ async def api_reminders_pending(limit: int = 20):
         })
     # For recurring reminders still pending acknowledgement, the next wake
     # should be their *next* occurrence, not the already-due current one.
-    nxt = await db.next_due_for_device()
-    nxt = tasks.next_due_for_pending(nxt, rows, get_settings().timezone)
+    nxt_row = await db.next_due_task_for_device()
+    nxt, next_id, next_title = tasks.next_due_and_task(
+        nxt_row, rows, get_settings().timezone
+    )
     payload = {
         "count": len(out),
         "reminders": out,
         "nextDueUtc": _iso_z(nxt),
+        "nextId": next_id,
+        "nextTitle": next_title,
     }
     payload.update(_device_time_context())
     return payload
