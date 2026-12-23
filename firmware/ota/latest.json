@@ -1,6 +1,6 @@
 ﻿{
-    "notes":  "Reminder screen now clears after acknowledge; responsive awake wait; OTA downgrade guard",
-    "sha256":  "082c7b23f23a093a2dbe4d8bc0b47a761a150fc02e009af363246c5e13dab4ec",
-    "version":  "2.0.0-rc52",
-    "file":  "pala_note-2.0.0-rc52.bin"
+    "notes":  "Longer reminder decision window; REC/PWR live from screen draw; auto-ack returns Home",
+    "sha256":  "fa7fdf9d5077e7a1e28d87032092ec6258e0e0e6f5a67b873bafc86ae7973fc8",
+    "version":  "2.0.0-rc53",
+    "file":  "pala_note-2.0.0-rc53.bin"
 }
