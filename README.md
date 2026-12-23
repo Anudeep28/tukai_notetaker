@@ -203,6 +203,12 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 
 - On the REMINDER screen: **REC** (upper button) = snooze → `POST /api/reminders/{id}/snooze` (device auth) — a tap sends 10 min, holding REC (~0.6 s) sends 30 min; the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
 
+### Device wake scheduling (firmware rc48+)
+
+- A reminder captured by voice on the device arms the RTC wake timer immediately from the local task due time, before the next `GET /api/reminders/pending` poll. That poll's `nextDueUtc` then confirms/replaces the target; an earlier still-future server target is kept.
+- The post-capture refresh is only consumed after a successful pending poll. If Wi-Fi or the poll fails, it stays pending for the 30 s retry; if the device still sleeps, it arms from the local task due as a fallback. On wake, due reminders are checked before background semantic indexing, and a shown reminder screen is kept.
+- **The server cannot wake a sleeping ESP32.** A reminder created only in the PWA/quick-text (or any server client) while the device is asleep is picked up on the device's next wake (including a manual button press), not at its due time. Create the reminder by voice on the device for an exact wake. Firmware rc48+ logs `[Reminder] local wake target ...`, `[Reminder] pending check failed; refresh kept for retry`, and the `[Sleep]` arm/result lines for diagnosis.
+
 ### Time zones and the device clock
 
 - The backend standard is **UTC** for storage and wire data (`dueUtc`, `nextDueUtc`, health epochs). `TIMEZONE` (default `Asia/Kolkata`) is the local zone used for date-only default times, recurrence wall-clock rules, Telegram reminders and watchdog text. It is validated as an IANA name at startup.
