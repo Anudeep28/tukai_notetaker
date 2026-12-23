@@ -1,0 +1,6 @@
+﻿{
+    "notes":  "Reminder screen now clears after acknowledge; responsive awake wait; OTA downgrade guard",
+    "sha256":  "082c7b23f23a093a2dbe4d8bc0b47a761a150fc02e009af363246c5e13dab4ec",
+    "version":  "2.0.0-rc52",
+    "file":  "pala_note-2.0.0-rc52.bin"
+}
