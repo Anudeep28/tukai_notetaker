@@ -125,6 +125,12 @@ def test_device_snooze_defaults_to_ten_minutes_and_validates(client, fake_ai):
         headers=vh.device_headers(),
     )
     assert bad.status_code == 422
+    bad = client.post(
+        f"/api/reminders/{task['id']}/snooze",
+        content='{"minutes": Infinity}',
+        headers={**vh.device_headers(), "Content-Type": "application/json"},
+    )
+    assert bad.status_code == 422
 
     missing = client.post(
         "/api/reminders/999999/snooze", json={"minutes": 10}, headers=vh.device_headers()

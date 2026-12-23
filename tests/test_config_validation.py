@@ -121,8 +121,32 @@ def test_env_example_documents_sprint1_settings():
         "LOGIN_WINDOW_SECONDS=",
         "SCHEDULER_ENABLED=",
         "DEFAULT_REMINDER_HOUR=9",
+        "DEVICE_UNACKED_AFTER_SECONDS=300",
     ):
         assert key in text, f".env.example does not document {key.rstrip('=')}"
+
+
+def test_device_unacked_after_seconds_env_and_validation(monkeypatch, set_env):
+    monkeypatch.delenv("DEVICE_UNACKED_AFTER_SECONDS", raising=False)
+    vh.clear_settings_cache()
+    assert _get_settings_or_raise().device_unacked_after_seconds == 300
+
+    for value in (1, 60, 86400):
+        set_env(DEVICE_UNACKED_AFTER_SECONDS=str(value))
+        assert _get_settings_or_raise().device_unacked_after_seconds == value
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["0", "-1", "abc", "1.5"],
+    ids=["zero", "negative", "non-numeric", "fractional"],
+)
+def test_device_unacked_after_seconds_invalid_rejected(monkeypatch, bad_value):
+    monkeypatch.setenv("DEVICE_UNACKED_AFTER_SECONDS", bad_value)
+    vh.clear_settings_cache()
+    with pytest.raises(Exception) as excinfo:
+        _get_settings_or_raise()
+    vh.assert_config_error(excinfo.value)
 
 
 def test_default_reminder_hour_env_and_validation(monkeypatch, set_env):

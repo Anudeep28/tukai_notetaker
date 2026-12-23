@@ -346,3 +346,181 @@ def test_snooze_and_due_change_rearm_the_watchdog(client, fake_ai, monkeypatch, 
     assert vh.db_scalar(
         "SELECT device_unacked_warned_at FROM tasks WHERE id = %s", (task["id"],)
     ) is None
+
+
+# ---------------------------------------------------------------------------
+# Regression: rescheduling must re-arm delivery, not just the watchdog
+# ---------------------------------------------------------------------------
+
+
+def test_reschedule_due_clears_channels_and_renotifies(
+    client, fake_ai, monkeypatch, set_env
+):
+    set_env(TELEGRAM_BOT_TOKEN="verify-telegram-token", TELEGRAM_CHAT_ID="123456789")
+    due = vh.iso_z(datetime.now(timezone.utc) - timedelta(minutes=10))
+    task = _create_reminder(client, fake_ai, title="Reschedule target", due_iso=due)
+
+    sent: list[str] = []
+    sched = _install_telegram(monkeypatch, sent)
+    asyncio.run(sched.dispatch_due())
+    assert len(sent) == 1
+    ack = client.post(
+        f"/api/reminders/{task['id']}/delivered", headers=vh.device_headers()
+    )
+    assert ack.status_code == 200
+
+    row = vh.db_row("SELECT * FROM tasks WHERE id = %s", (task["id"],))
+    assert row["notified_at"] is not None
+    assert row["device_notified_at"] is not None
+
+    # Moving the due time to a different instant is a fresh delivery window:
+    # both channels and the watchdog sentinel are cleared, so the new time is
+    # actually delivered (not a watchdog-only follow-up, not silence).
+    patch = client.patch(
+        f"/api/tasks/{task['id']}",
+        json={"dueUtc": vh.future_due_iso(5), "datePrecision": "time"},
+        headers=_headers(client),
+    )
+    assert patch.status_code == 200, patch.text[:300]
+    row = vh.db_row("SELECT * FROM tasks WHERE id = %s", (task["id"],))
+    assert row["notified_at"] is None
+    assert row["device_notified_at"] is None
+    assert row["device_unacked_warned_at"] is None
+
+    sent.clear()
+    # Simulate time passing until the new due time arrives.
+    vh.db_exec(
+        "UPDATE tasks SET due_utc = now() - interval '10 minutes' WHERE id = %s",
+        (task["id"],),
+    )
+    asyncio.run(sched.dispatch_due())
+    assert len(sent) == 1, f"expected a fresh first reminder, got {sent!r}"
+    assert "Reschedule target" in sent[0]
+    assert "picked it up" not in sent[0]
+
+
+def test_same_value_due_patch_does_not_duplicate_delivery(
+    client, fake_ai, monkeypatch, set_env
+):
+    set_env(TELEGRAM_BOT_TOKEN="verify-telegram-token", TELEGRAM_CHAT_ID="123456789")
+    due = vh.iso_z(datetime.now(timezone.utc) - timedelta(minutes=10))
+    task = _create_reminder(client, fake_ai, title="Same due reminder", due_iso=due)
+
+    sent: list[str] = []
+    sched = _install_telegram(monkeypatch, sent)
+    asyncio.run(sched.dispatch_due())  # first reminder
+    vh.db_exec(
+        "UPDATE tasks SET notified_at = now() - interval '10 minutes' WHERE id = %s",
+        (task["id"],),
+    )
+    asyncio.run(sched.dispatch_due())  # one watchdog follow-up
+    assert sum("picked it up" in m for m in sent) == 1
+
+    before = vh.db_row("SELECT * FROM tasks WHERE id = %s", (task["id"],))
+    patch = client.patch(
+        f"/api/tasks/{task['id']}",
+        json={"dueUtc": vh.iso_z(before["due_utc"]), "datePrecision": "time"},
+        headers=_headers(client),
+    )
+    assert patch.status_code == 200, patch.text[:300]
+    after = vh.db_row("SELECT * FROM tasks WHERE id = %s", (task["id"],))
+    assert after["notified_at"] == before["notified_at"]
+    assert after["device_notified_at"] == before["device_notified_at"]
+    assert after["device_unacked_warned_at"] == before["device_unacked_warned_at"]
+
+    sent.clear()
+    asyncio.run(sched.dispatch_due())
+    assert sent == [], f"same-value due PATCH duplicated delivery: {sent!r}"
+
+
+# ---------------------------------------------------------------------------
+# Health leniency edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_device_health_extreme_values_are_ignored_not_500(client):
+    headers = {**vh.device_headers(), "Content-Type": "application/json"}
+    # JSON allows NaN/Infinity in Python's parser; oversized ints overflow the
+    # DB columns. None of these may turn telemetry into a 500.
+    raw = (
+        '{"firmware": "edge", "batteryPct": 1e400, "freeHeap": 2147483648, '
+        '"uptimeMs": 100000000000000000000, "wakeCauseCode": 1e400, '
+        '"nextReminderEpoch": 1e400, "futureField": [NaN, Infinity]}'
+    )
+    resp = client.post("/api/device/health", content=raw, headers=headers)
+    assert resp.status_code == 200, resp.text[:300]
+    row = vh.db_row("SELECT * FROM device_health WHERE id = %s", (resp.json()["id"],))
+    assert row["firmware"] == "edge"
+    assert row["battery_pct"] is None
+    assert row["free_heap"] is None
+    assert row["uptime_ms"] is None
+    assert row["wake_cause_code"] is None
+    assert row["next_reminder"] is None
+    assert row["raw"]["futureField"] == [None, None]
+
+    # A normal huge-but-valid value still stores.
+    resp = client.post(
+        "/api/device/health",
+        json={"freeHeap": 2147483647, "uptimeMs": 9223372036854775807},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text[:300]
+    row = vh.db_row("SELECT * FROM device_health WHERE id = %s", (resp.json()["id"],))
+    assert row["free_heap"] == 2_147_483_647
+    assert row["uptime_ms"] == 9_223_372_036_854_775_807
+
+
+def test_device_health_deeply_nested_payload_never_500(client):
+    deep = "[" * 500 + "1" + "]" * 500
+    body = '{"firmware": ' + deep + ', "futureField": ' + deep + ', "batteryPct": 42}'
+    headers = {**vh.device_headers(), "Content-Type": "application/json"}
+    resp = client.post("/api/device/health", content=body, headers=headers)
+    assert resp.status_code == 200, resp.text[:300]
+    row = vh.db_row("SELECT * FROM device_health WHERE id = %s", (resp.json()["id"],))
+    assert row["battery_pct"] == 42
+    assert row["firmware"] == ""
+    assert isinstance(row["raw"], dict)  # raw may be dropped, never a 500
+
+    got = client.get("/api/device/health", headers=_headers(client))
+    assert got.status_code == 200
+    assert "raw" not in got.json()["health"]
+
+
+def test_device_health_nul_and_lone_surrogates_are_scrubbed(client):
+    headers = {**vh.device_headers(), "Content-Type": "application/json"}
+    body = (
+        '{"firmware": "a\\u0000b", "wakeCause": "\\ud800", '
+        '"futureField": "x\\u0000y", "batteryPct": 50}'
+    )
+    resp = client.post("/api/device/health", content=body, headers=headers)
+    assert resp.status_code == 200, resp.text[:300]
+    row = vh.db_row("SELECT * FROM device_health WHERE id = %s", (resp.json()["id"],))
+    assert row["battery_pct"] == 50
+    assert row["firmware"] == "ab"
+    assert row["wake_cause"] == "?"
+    assert row["raw"]["futureField"] == "xy"
+    assert row["raw"]["firmware"] == "ab"
+
+
+def test_device_health_latest_is_null_before_first_wake_and_orders_by_received(client):
+    assert client.get("/api/device/health", headers=_headers(client)).json() == {
+        "health": None
+    }
+
+    first = _post_health(client, _health_payload(firmware="first"))
+    second = _post_health(client, _health_payload(firmware="second"))
+    assert first.status_code == 200 and second.status_code == 200
+    assert client.get("/api/device/health", headers=_headers(client)).json()[
+        "health"
+    ]["id"] == second.json()["id"]
+
+    # "Latest" is the newest received time, not merely the largest id (for
+    # example, a slow transaction that started earlier can insert later).
+    vh.db_exec(
+        "UPDATE device_health SET received_utc = now() + interval '1 minute' "
+        "WHERE id = %s",
+        (first.json()["id"],),
+    )
+    latest = client.get("/api/device/health", headers=_headers(client)).json()["health"]
+    assert latest["id"] == first.json()["id"]
+    assert latest["firmware"] == "first"

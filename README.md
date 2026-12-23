@@ -125,7 +125,7 @@ All variables go in `.env` (see `.env.example`). The important ones:
 | `ELEVENLABS_VOICE_ID` | no | ElevenLabs voice id for TTS |
 | `TTS_ENABLED` | no | `true` to enable `/v1/audio/speech` (default `false` → 204) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | push due reminders to Telegram; if unset, dispatch is a no-op |
-| `DEVICE_UNACKED_AFTER_SECONDS` | no | Telegram follow-up when a due reminder still has no device ack after this many seconds (default 300) |
+| `DEVICE_UNACKED_AFTER_SECONDS` | no | Telegram follow-up when a due, open (non-recurring) reminder still has no device ack after this many seconds (default 300, minimum 1; requires Telegram) |
 | `TIMEZONE` | no | IANA timezone used for reminder times (default `Asia/Kolkata`) |
 | `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL` | no | default `deepseek-chat`, `https://api.deepseek.com` |
 | `ELEVENLABS_STT_MODEL`, `ELEVENLABS_TTS_MODEL` | no | defaults `scribe_v1`, `eleven_flash_v2_5` |
@@ -183,7 +183,7 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 ### Recurring reminders, snooze and review
 
 - Task `recurrence` is one of `daily`, `weekdays`, `weekly`, `monthly` (or empty). Completion, device acknowledgement and successful Telegram delivery each close the current occurrence and create the next open occurrence (the old row is kept as done history). Recurrence follows local wall-clock time in `TIMEZONE`; monthly dates clamp to month end and advance iteratively.
-- `POST /api/tasks/{id}/snooze` takes exactly one of `minutes` (1–43200) or an aware ISO `until`; it moves an open task forward, sets precision to `time`, clears `notified_at`/`device_notified_at`, and keeps the recurrence. The device picks up the new due time through its normal pending/next-due pulls.
+- `POST /api/tasks/{id}/snooze` takes exactly one of `minutes` (1–43200) or an aware ISO `until`; it moves an open task forward, sets precision to `time`, clears `notified_at`/`device_notified_at`, and keeps the recurrence. The device picks up the new due time through its normal pending/next-due pulls. Snoozing an occurrence of a recurring task re-anchors the series: the next occurrence is calculated from the snoozed due time (web and device snooze behave the same).
 - Date-only tasks are normalised to `DEFAULT_REMINDER_HOUR` in local time. Recurring tasks with no date get their first occurrence at the next interval boundary at that hour.
 - Tasks carry a `confidence` (0–100). The Reminders UI puts dated tasks below 70 into a **Needs review** section with their original wording; **Looks right** sets confidence to 100. The task PATCH API accepts `confidence` too.
 - `GET /api/reminders/pending` keeps its device-facing shape; `nextDueUtc` now also considers the next occurrence of currently pending recurring reminders, so the ESP32's RTC wake timer keeps ticking across repeats.
@@ -191,8 +191,9 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 ### Device health & unacked-reminder watchdog
 
 - The firmware posts `POST /api/device/health` on every wake (firmware version, battery %, Wi-Fi RSSI, wake cause, last sleep decision: target, wait seconds, timer-arm result, free heap, uptime). The latest row is shown in the PWA Reminders view as a **Device** card (last seen / battery / firmware / last wake).
-- If a due reminder was pushed to Telegram but still has no `device_notified_at` acknowledgement `DEVICE_UNACKED_AFTER_SECONDS` after its due time, the scheduler sends ONE Telegram follow-up ("device hasn't picked it up yet") and records `tasks.device_unacked_warned_at`. Changing a task's due time or snoozing re-arms the watchdog.
-- `device_health` holds one row per wake; `tasks.device_unacked_warned_at` is added automatically on startup.
+- If a due, open (non-recurring) reminder was pushed to Telegram but still has no `device_notified_at` acknowledgement `DEVICE_UNACKED_AFTER_SECONDS` after its due time, the scheduler sends ONE Telegram follow-up ("device hasn't picked it up yet") and records `tasks.device_unacked_warned_at`. Changing a task's due time to a different instant clears both delivery channels and re-arms the whole delivery window (a same-value `PATCH dueUtc` does not reset delivery state, so it cannot duplicate reminders); snoozing does the same.
+- Recurring occurrences delivered to Telegram are closed and advanced to the next occurrence (see Recurring reminders), so they are not watchdog-eligible: the device pulls the next occurrence when it is due, and no "device hasn't picked it up" follow-up is sent for the advanced occurrence. With Telegram enabled, the first channel to handle an occurrence also advances it.
+- `device_health` holds one row per wake (no automatic pruning); `tasks.device_unacked_warned_at` is added automatically on startup.
 
 ### Device reminder controls (snooze / dismiss)
 
@@ -249,6 +250,9 @@ When upgrading an existing Sprint 1 install, Sprint 2 adds the `recurrence` colu
   disabled for tests); APScheduler is not required (the suite injects a small
   fake when absent); Node is optional and only used for syntax/static checks of
   the frontend/service-worker assets.
+- CI: `.github/workflows/ci.yml` runs the pytest suite (including the Node
+  service-worker harness) against a Postgres 18 service on every push to `main`
+  and every pull request.
 - `tests/key_check.py` — proves the configured DeepSeek / ElevenLabs keys actually work (it hits the live `/v1/responses` and `/v1/audio/transcriptions`).
 - `tests/audit_auth.py` — read-only auth audit of every public route (expects 401 without a token).
 - `tests/e2e.sh` — end-to-end smoke test (creates a note, searches it). Reads `DEVICE_TOKEN` / `WEB_PASSWORD` from the environment or `/opt/notetaker/.env`.

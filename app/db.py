@@ -513,9 +513,23 @@ async def update_task(task_id: int, fields: dict[str, Any]) -> bool:
         sets.append(f"{column} = %s")
         params.append(value)
     if "due_utc" in fields:
-        # A moved due time is a fresh delivery window: re-arm the device
-        # watchdog so an unacked new time can be warned about again.
-        sets.append("device_unacked_warned_at = NULL")
+        # A moved due time is a fresh delivery window: clear both notification
+        # channels and re-arm the watchdog so the new time is delivered and can
+        # be warned about. A same-value PATCH must not reset delivery state (it
+        # would duplicate reminders / watchdog follow-ups for the same due).
+        # PostgreSQL evaluates all UPDATE right-hand sides against the old row,
+        # so `due_utc IS DISTINCT FROM %s` compares the previous due to the new.
+        sets.extend(
+            [
+                "notified_at = CASE WHEN due_utc IS DISTINCT FROM %s "
+                "THEN NULL ELSE notified_at END",
+                "device_notified_at = CASE WHEN due_utc IS DISTINCT FROM %s "
+                "THEN NULL ELSE device_notified_at END",
+                "device_unacked_warned_at = CASE WHEN due_utc IS DISTINCT FROM %s "
+                "THEN NULL ELSE device_unacked_warned_at END",
+            ]
+        )
+        params.extend([fields["due_utc"], fields["due_utc"], fields["due_utc"]])
     if not sets:
         return False
     params.append(task_id)
@@ -687,6 +701,11 @@ async def mark_device_unacked_warned(task_id: int) -> bool:
 
 async def insert_device_health(fields: dict[str, Any]) -> int:
     """Store one device health snapshot (one row per wake)."""
+    try:
+        raw_json = json.dumps(fields.get("raw") or {})
+    except (TypeError, ValueError, RecursionError):
+        # Never let odd telemetry raw data break the insert; parsed columns win.
+        raw_json = "{}"
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -710,7 +729,7 @@ async def insert_device_health(fields: dict[str, Any]) -> int:
                     fields.get("sleep_arm") or "",
                     fields.get("free_heap"),
                     fields.get("uptime_ms"),
-                    json.dumps(fields.get("raw") or {}),
+                    raw_json,
                 ),
             )
             row = await cur.fetchone()
@@ -722,7 +741,10 @@ async def latest_device_health():
     """Most recent device health snapshot, or None before the first wake."""
     async with get_conn() as conn:
         async with conn.cursor() as cur:
-            await cur.execute("SELECT * FROM device_health ORDER BY id DESC LIMIT 1")
+            await cur.execute(
+                "SELECT * FROM device_health "
+                "ORDER BY received_utc DESC, id DESC LIMIT 1"
+            )
             return await cur.fetchone()
 
 

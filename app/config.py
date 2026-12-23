@@ -124,8 +124,8 @@ class Settings(BaseSettings):
             raise ValueError("dedupe/idempotency windows must not be negative")
         if self.login_max_attempts < 1 or self.login_window_seconds < 1:
             raise ValueError("login rate-limit settings must be positive")
-        if self.device_unacked_after_seconds < 0:
-            raise ValueError("DEVICE_UNACKED_AFTER_SECONDS must not be negative")
+        if self.device_unacked_after_seconds < 1:
+            raise ValueError("DEVICE_UNACKED_AFTER_SECONDS must be at least 1 second")
         origins = self.cors_origin_list
         if any(origin == "*" for origin in origins):
             raise ValueError(

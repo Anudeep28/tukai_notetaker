@@ -8,6 +8,7 @@ import hmac
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import re
 import time
@@ -752,7 +753,7 @@ async def api_reminder_snooze(task_id: int, request: Request):
     if isinstance(payload, dict) and payload.get("minutes") is not None:
         try:
             minutes = int(payload["minutes"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _http_error(422, "minutes must be an integer")
     if not (1 <= minutes <= 43_200):
         _http_error(422, "minutes must be between 1 and 43200")
@@ -784,15 +785,40 @@ def _health_int(
     value = payload.get(key)
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if lo is not None and number < lo:
         return None
     if hi is not None and number > hi:
         return None
     return number
+
+
+def _clean_text(value: str) -> str:
+    """Make a string safe for PostgreSQL text/JSONB (no NUL, no lone surrogates)."""
+    value = value.replace("\x00", "")
+    try:
+        return value.encode("utf-8", "replace").decode("utf-8")
+    except Exception:
+        return value.encode("ascii", "replace").decode("ascii")
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats (NaN/Infinity, which JSONB rejects) with null
+    and scrub strings PostgreSQL cannot store."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _clean_text(value)
+    if isinstance(value, dict):
+        return {_clean_text(str(k)): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def _health_epoch(payload: dict[str, Any], key: str) -> datetime | None:
@@ -805,7 +831,12 @@ def _health_epoch(payload: dict[str, Any], key: str) -> datetime | None:
 
 def _health_text(payload: dict[str, Any], key: str, limit: int) -> str:
     value = payload.get(key)
-    return "" if value is None else str(value)[:limit]
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    try:
+        return _clean_text(str(value))[:limit]
+    except RecursionError:
+        return ""
 
 
 @app.post("/api/device/health", dependencies=[Depends(device_auth)])
@@ -827,10 +858,18 @@ async def api_device_health_report(request: Request):
         "sleep_next_reminder": _health_epoch(payload, "sleepNextReminderEpoch"),
         "sleep_wait_sec": _health_int(payload, "sleepWaitSec", 0, 30 * 24 * 3600),
         "sleep_arm": _health_text(payload, "sleepArm", 32),
-        "free_heap": _health_int(payload, "freeHeap", 0),
-        "uptime_ms": _health_int(payload, "uptimeMs", 0),
-        "raw": payload,
+        # Match the INTEGER/BIGINT columns so absurd values are ignored
+        # instead of raising a DB overflow and 500ing telemetry.
+        "free_heap": _health_int(payload, "freeHeap", 0, 2_147_483_647),
+        "uptime_ms": _health_int(payload, "uptimeMs", 0, 9_223_372_036_854_775_807),
     }
+    try:
+        fields["raw"] = _json_safe(payload)
+    except RecursionError:
+        # Pathologically deep JSON: keep the parsed fields, drop the raw copy
+        # (the DB layer stores {}). Telemetry must never 500 for a payload the
+        # JSON parser accepted.
+        fields["raw"] = None
     health_id = await db.insert_device_health(fields)
     log.info(
         "[health] #%d fw=%s battery=%s rssi=%s wake=%s(%s) wait=%s arm=%s",
