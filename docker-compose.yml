@@ -11,6 +11,9 @@ services:
       - .env
     volumes:
       - notetaker_models:/models
+      # OTA firmware images + latest.json manifest (drop new .bin here and
+      # restart is not needed — the app reads the directory on each request)
+      - ./firmware/ota:/srv/firmware/ota:ro
     # no published ports with host networking; uvicorn binds 0.0.0.0:8099
     security_opt:
       - no-new-privileges:true
