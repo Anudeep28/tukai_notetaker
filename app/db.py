@@ -753,7 +753,9 @@ async def device_health_history(limit: int = 20):
     async with get_conn() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT * FROM device_health ORDER BY id DESC LIMIT %s", (limit,)
+                "SELECT * FROM device_health "
+                "ORDER BY received_utc DESC, id DESC LIMIT %s",
+                (limit,),
             )
             return list(await cur.fetchall())
 

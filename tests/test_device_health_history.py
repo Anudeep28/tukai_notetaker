@@ -51,3 +51,24 @@ def test_health_history_limit_param(client):
     # limit is clamped, not rejected
     assert client.get("/api/device/health/history?limit=0", headers=headers).json()["items"]
     assert len(client.get("/api/device/health/history?limit=9999", headers=headers).json()["items"]) == 3
+
+
+def test_health_history_orders_by_received_time_not_just_id(client):
+    first = _post_health(client, firmware="first")
+    second = _post_health(client, firmware="second")
+    assert first.status_code == 200 and second.status_code == 200
+
+    # A slow transaction that started earlier can insert later (larger id but
+    # older received_utc); "newest first" should follow received_utc.
+    vh.db_exec(
+        "UPDATE device_health SET received_utc = now() + interval '1 minute' "
+        "WHERE id = %s",
+        (first.json()["id"],),
+    )
+    items = client.get(
+        "/api/device/health/history", headers=vh.web_headers(client)
+    ).json()["items"]
+    assert [it["id"] for it in items[:2]] == [
+        first.json()["id"],
+        second.json()["id"],
+    ]

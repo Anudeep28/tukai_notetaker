@@ -122,6 +122,7 @@ def test_env_example_documents_sprint1_settings():
         "SCHEDULER_ENABLED=",
         "DEFAULT_REMINDER_HOUR=9",
         "DEVICE_UNACKED_AFTER_SECONDS=300",
+        "FIRMWARE_OTA_DIR=firmware/ota",
     ):
         assert key in text, f".env.example does not document {key.rstrip('=')}"
 
