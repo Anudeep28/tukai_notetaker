@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc54",
-    "file":  "pala_note-2.0.0-rc54.bin",
-    "sha256":  "202be002ba70226d6333b8c96ff96ddb0724913fa5c9cbfc95abad32e236cefd",
-    "notes":  "Server task sync, device Ask task completion push, input-priority reminder checks"
+    "version":  "2.0.0-rc55",
+    "file":  "pala_note-2.0.0-rc55.bin",
+    "sha256":  "ac61c2bec0f46ac738f805474f45af476084eb51675e3a2a99758c2743d08bcc",
+    "notes":  "Task sync with device completion queue; input-priority reminder checks"
 }
