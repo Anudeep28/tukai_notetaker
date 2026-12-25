@@ -111,3 +111,16 @@ def test_firmware_latest_missing_or_broken_manifest(client, tmp_path, monkeypatc
         json.dumps({"version": "2.0.0-rc99", "file": "../evil.bin"}), encoding="utf-8"
     )
     assert client.get("/api/firmware/latest", headers=vh.device_headers()).status_code == 500
+
+
+def test_firmware_latest_tolerates_utf8_bom_manifest(client, tmp_path, monkeypatch):
+    """PowerShell's Set-Content -Encoding UTF8 prepends a BOM; the manifest
+    must still parse (the release-ota.ps1 publisher produces such files)."""
+    _use_dir(monkeypatch, tmp_path)
+    _publish(tmp_path)
+    raw = (tmp_path / "latest.json").read_bytes()
+    (tmp_path / "latest.json").write_bytes(b"\xef\xbb\xbf" + raw)
+
+    resp = client.get("/api/firmware/latest", headers=vh.device_headers())
+    assert resp.status_code == 200, resp.text[:200]
+    assert resp.json()["version"] == "2.0.0-rc99"

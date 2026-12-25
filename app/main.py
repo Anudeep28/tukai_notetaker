@@ -967,7 +967,9 @@ async def api_firmware_latest():
     if not manifest_path.is_file():
         _http_error(404, "no firmware published", "not_found")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # utf-8-sig: the PowerShell publisher (Set-Content -Encoding UTF8)
+        # writes a BOM; plain utf-8 makes json.loads reject the manifest.
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         _http_error(500, "firmware manifest unreadable")
     if not isinstance(manifest, dict):
