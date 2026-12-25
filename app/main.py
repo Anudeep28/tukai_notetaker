@@ -602,6 +602,43 @@ async def api_tasks(
     return {"tasks": [_ser(r) for r in rows]}
 
 
+# ── Device task sync ────────────────────────────────────────────────
+# The device's local brain only knows notes it processed itself. These
+# device-token endpoints let its task list follow the server archive (website
+# edits, deletions, completions, web-created tasks) and report completions back.
+
+@app.get("/api/device/tasks", dependencies=[Depends(device_auth)])
+async def api_device_tasks(limit: int = Query(default=500, ge=1, le=1000)):
+    rows = await db.all_tasks(status="open", limit=limit)
+    return {
+        "count": len(rows),
+        "tasks": [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "dueUtc": _iso_z(r.get("due_utc")),
+                "createdUtc": _iso_z(r.get("created_utc")),
+                "type": r.get("type") or "todo",
+                "datePrecision": r.get("date_precision") or "none",
+                "noteId": r.get("note_id"),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/device/tasks/{task_id}/done", dependencies=[Depends(device_auth)])
+async def api_device_task_done(task_id: int):
+    """Complete a server task from the device (used by synced device Ask)."""
+    result = await tasks.mark_done(task_id)
+    if result is None:
+        _http_error(404, "task not found", "not_found")
+    out: dict[str, Any] = {"ok": True}
+    if result and result.get("nextTask") is not None:
+        out["nextTask"] = _ser(result["nextTask"])
+    return out
+
+
 @app.get("/api/tasks/due", dependencies=[Depends(web_auth)])
 async def api_due():
     rows = await db.due_tasks()
