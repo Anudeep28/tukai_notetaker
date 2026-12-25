@@ -1,6 +1,6 @@
-﻿{
-    "notes":  "Longer reminder decision window; REC/PWR live from screen draw; auto-ack returns Home",
-    "sha256":  "fa7fdf9d5077e7a1e28d87032092ec6258e0e0e6f5a67b873bafc86ae7973fc8",
-    "version":  "2.0.0-rc53",
-    "file":  "pala_note-2.0.0-rc53.bin"
+{
+    "version":  "2.0.0-rc54",
+    "file":  "pala_note-2.0.0-rc54.bin",
+    "sha256":  "202be002ba70226d6333b8c96ff96ddb0724913fa5c9cbfc95abad32e236cefd",
+    "notes":  "Server task sync, device Ask task completion push, input-priority reminder checks"
 }
