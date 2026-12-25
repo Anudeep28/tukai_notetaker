@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc55",
-    "file":  "pala_note-2.0.0-rc55.bin",
-    "sha256":  "ac61c2bec0f46ac738f805474f45af476084eb51675e3a2a99758c2743d08bcc",
-    "notes":  "Task sync with device completion queue; input-priority reminder checks"
+    "version":  "2.0.0-rc56",
+    "file":  "pala_note-2.0.0-rc56.bin",
+    "sha256":  "3cd6f83d5b11df48943987ee79401404951bec385619c803adf1cb7571db9901",
+    "notes":  "Ask detail questions use server-augmented retrieval; server source/task ids accepted"
 }
