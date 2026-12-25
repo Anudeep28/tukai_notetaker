@@ -163,6 +163,22 @@ def test_extract_query_markers_and_precedence():
     assert len(long_q) == 500 and long_q == "x" * 500
 
 
+def test_extract_query_device_user_utterance():
+    prompt = (
+        "Local time: 2026-12-25T22:30:00+05:30\n"
+        "User utterance: with whom is the meeting tomorrow\n"
+        "OPEN TASKS (authoritative):\n"
+        "[t1] type=reminder due=2026-12-26T09:00:00Z title=Set up a meeting with Hemant\n"
+        "Relevant memories:\n"
+        "[Note #12] Title: Meeting with Hemant"
+    )
+    assert extract_query(prompt) == "with whom is the meeting tomorrow"
+    assert (
+        extract_query("User utterance: When is the meeting?\nOPEN TASKS (authoritative):\n- x")
+        == "When is the meeting?"
+    )
+
+
 def test_extract_query_fallbacks():
     # No marker: last line containing '?' wins.
     assert extract_query("System prompt\nWhat is due today?\nThanks") == "What is due today?"
@@ -494,6 +510,42 @@ def test_device_ask_query_fallback_last_question_line(client, fake_ai):
     assert sent.startswith(prompt + "\n\n")
     assert "Server notes (cite ids in sourceNoteIds):" in sent
     assert "Dentist visit" in sent
+
+
+def test_device_ask_user_utterance_retrieves_server_note(client, fake_ai):
+    """The firmware prompt marker must drive retrieval of a web-created note."""
+    headers = _headers(client)
+    vh.create_note(
+        client,
+        headers,
+        fake_ai,
+        "remind me to setup a meeting tomorrow with Hemant",
+        vh.make_memory(
+            title="Meeting with Hemant",
+            summary="Set up a meeting tomorrow with Hemant",
+        ),
+    )
+    fake_ai.embed_error = RuntimeError("embed down")
+    fake_ai.answer_result = {
+        "answer": "You have a meeting with Hemant tomorrow.",
+        "action": "none",
+        "taskIds": [],
+        "found": True,
+        "sourceNoteIds": [],
+    }
+    prompt = (
+        "Local time: 2026-12-25T22:30:00+05:30\n"
+        "User utterance: meeting with Hemant tomorrow\n"
+        "OPEN TASKS (authoritative):\n"
+        "Relevant memories:"
+    )
+    resp = _device_ask(client, prompt)
+    assert resp.status_code == 200, resp.text[:400]
+    sent = fake_ai.answer_calls[0]["prompt"]
+    assert sent.startswith(prompt + "\n\n")
+    assert "Server notes (cite ids in sourceNoteIds):" in sent
+    assert "Meeting with Hemant" in sent
+    assert "Hemant" in sent
 
 
 def test_device_ask_retrieval_failure_is_nonfatal(client, fake_ai, monkeypatch):

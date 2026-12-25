@@ -34,10 +34,18 @@ def extract_query(prompt: str) -> str:
     text = (prompt or "").strip()
     if not text:
         return ""
-    for marker in ("Question:", "User question:", "question:", "Ask:", "ASK:"):
+    # Device Ask prompts use "User utterance:" and then append open-task and
+    # memory sections. Stop at those sections so the retrieval query is the
+    # spoken question, not the tail of the prompt.
+    for marker in ("User utterance:", "Question:", "User question:", "question:", "Ask:", "ASK:"):
         if marker in text:
             candidate = text.split(marker, 1)[1].strip()
-            candidate = candidate.split("\n\n", 1)[0].strip()
+            for terminator in (
+                "\nOPEN TASKS (authoritative):",
+                "\nRelevant memories:",
+                "\n\n",
+            ):
+                candidate = candidate.split(terminator, 1)[0].strip()
             if candidate:
                 return candidate[:500]
     lines = [line.strip() for line in text.splitlines() if "?" in line and line.strip()]
