@@ -15,6 +15,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from .config import get_settings
 from .recurrence import normalise_recurrence
@@ -150,21 +151,54 @@ def fix_dsn(url: str) -> str:
     return url
 
 
+# Lazily created connection pool. Bound to the event loop that first touches
+# it; tests that run each call in a fresh asyncio.run() get a new pool per
+# loop instead of a stale cross-loop connection.
+_pool: AsyncConnectionPool | None = None
+_pool_loop: asyncio.AbstractEventLoop | None = None
+_pool_lock = asyncio.Lock()
+
+
+async def _get_pool() -> AsyncConnectionPool:
+    global _pool, _pool_loop
+    loop = asyncio.get_running_loop()
+    if _pool is None or _pool_loop is not loop:
+        async with _pool_lock:
+            if _pool is None or _pool_loop is not asyncio.get_running_loop():
+                s = get_settings()
+                pool = AsyncConnectionPool(
+                    conninfo=fix_dsn(s.database_url),
+                    min_size=1,
+                    max_size=s.db_pool_max_size,
+                    open=False,
+                    # Keep API timestamps (created_utc, due_utc, JSON task
+                    # timestamps) deterministically UTC regardless of the
+                    # Postgres server timezone.
+                    kwargs={
+                        "row_factory": dict_row,
+                        "autocommit": False,
+                        "options": "-c timezone=UTC",
+                    },
+                )
+                await pool.open(wait=True)
+                _pool = pool
+                _pool_loop = loop
+    return _pool
+
+
+async def close_pool() -> None:
+    """Drain the pool at shutdown (called from the app lifespan)."""
+    global _pool, _pool_loop
+    pool, _pool, _pool_loop = _pool, None, None
+    if pool is not None:
+        await pool.close()
+
+
 @asynccontextmanager
 async def get_conn():
-    s = get_settings()
-    conn = await psycopg.AsyncConnection.connect(
-        fix_dsn(s.database_url),
-        row_factory=dict_row,
-        autocommit=False,
-        # Keep API timestamps (created_utc, due_utc, JSON task timestamps)
-        # deterministically UTC regardless of the Postgres server timezone.
-        options="-c timezone=UTC",
-    )
-    try:
+    pool = await _get_pool()
+    async with pool.connection() as conn:
         yield conn
-    finally:
-        await conn.close()
 
 
 async def init_db() -> None:

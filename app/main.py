@@ -21,12 +21,12 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import ai, ask, db, idempotency, ingest, tasks
 from .config import get_settings
-from .ratelimit import login_limiter
+from .ratelimit import login_limiter, paid_limiter
 from .schemas import (
     AskRequest,
     LoginRequest,
@@ -55,9 +55,21 @@ _CSP = (
 )
 
 
+def _is_loopback(host: str) -> bool:
+    return host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    if settings.public_base_url.startswith("http://") and not _is_loopback(
+        settings.public_base_url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+    ):
+        log.warning(
+            "PUBLIC_BASE_URL is plain HTTP on a non-loopback host: DEVICE_TOKEN, "
+            "WEB_TOKEN and all note audio travel in cleartext. Put the shim "
+            "behind TLS (Caddy/nginx) — the firmware only does HTTPS."
+        )
     await db.init_db()
     sched = None
     if settings.scheduler_enabled:
@@ -70,6 +82,7 @@ async def lifespan(app: FastAPI):
     yield
     if sched is not None:
         sched.shutdown(wait=False)
+    await db.close_pool()
 
 
 app = FastAPI(
@@ -108,11 +121,18 @@ def device_auth(request: Request) -> None:
 WEB_TOKEN_TTL = 30 * 24 * 3600  # 30 days
 
 
+def _web_signing_key() -> bytes:
+    """HMAC key derived from WEB_SECRET *and* the current WEB_PASSWORD, so a
+    password change automatically invalidates every issued session token."""
+    s = get_settings()
+    pw = hashlib.sha256(s.web_password.encode("utf-8")).digest()
+    return hmac.new(s.web_secret.encode(), b"webtoken:" + pw, hashlib.sha256).digest()
+
+
 def _web_sig(exp: int) -> str:
     """HMAC over the expiry stamp, keyed with WEB_SECRET. The token IS the
     signature + expiry, so there is no server-side session store to lose."""
-    secret = get_settings().web_secret
-    return hmac.new(secret.encode(), str(exp).encode(), hashlib.sha256).hexdigest()
+    return hmac.new(_web_signing_key(), str(exp).encode(), hashlib.sha256).hexdigest()
 
 
 def make_web_token() -> str:
@@ -159,6 +179,21 @@ def _http_error(
         detail={"error": {"message": message, "type": type_}},
         headers=headers,
     )
+
+
+async def _paid_call_budget(request: Request, scope: str) -> None:
+    """Cost guard for endpoints that call paid upstreams. Keyed by source IP;
+    the device is a single token so "device" collapses to one bucket."""
+    ip = request.client.host if request.client else "unknown"
+    key = scope if scope == "device" else f"{scope}:{ip}"
+    wait = await paid_limiter.retry_after(key)
+    if wait > 0:
+        _http_error(
+            429,
+            f"too many requests; try again in {wait}s",
+            "rate_limit",
+            headers={"Retry-After": str(wait)},
+        )
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -246,6 +281,7 @@ async def transcriptions(
     file: UploadFile = File(...),
     model: str = Form(default=""),
 ):
+    await _paid_call_budget(request, "device")
     audio = await _read_upload(file)
     filename, content_type = _audio_meta(file)
     log.info(
@@ -278,6 +314,7 @@ async def responses(request: Request):
     """The firmware POSTs an OpenAI Responses-API payload whose `text.format`
     carries a JSON schema. We must honour whatever schema it sends, because the
     device validates the returned object strictly on its side."""
+    await _paid_call_budget(request, "device")
     payload = await request.json()
     body = payload.get("input") or payload.get("messages") or ""
     if isinstance(body, list):
@@ -301,14 +338,9 @@ async def responses(request: Request):
     # Plain-text callers (daily/weekly briefings, memory recaps) use the
     # Responses contract without a JSON schema. They are not notes: proxy them
     # as a plain completion so they neither display a memory JSON blob nor
-    # create tasks/events. Legacy no-schema note captures always carry
-    # "Transcript:" in the prompt and still go through classification below.
-    is_note_capture = (
-        format_name == "pala_memory"
-        or schema is not None
-        or "Transcript:" in prompt
-        or "transcript:" in prompt
-    )
+    # create tasks/events. Note captures are identified by the declared format
+    # only — never by prompt text, which a briefing could legitimately contain.
+    is_note_capture = format_name == "pala_memory" or schema is not None
     if format_name != "pala_action_response" and not is_note_capture:
         try:
             text = await ai.complete_text(payload.get("instructions") or "", prompt)
@@ -382,6 +414,7 @@ def _extract_transcript(prompt: str) -> str:
 
 @app.post("/v1/embeddings", dependencies=[Depends(device_auth)])
 async def embeddings(request: Request):
+    await _paid_call_budget(request, "device")
     payload = await request.json()
     inp = payload.get("input", "")
     if isinstance(inp, list):
@@ -401,6 +434,8 @@ async def embeddings(request: Request):
 async def speech(request: Request):
     """TTS for spoken Ask answers (ElevenLabs PCM 24 kHz mono s16le)."""
     s = get_settings()
+    if s.tts_enabled:
+        await _paid_call_budget(request, "device")
     if not s.tts_enabled:
         return Response(status_code=204)
     try:
@@ -468,6 +503,7 @@ async def api_notes(
 @app.post("/api/notes/text", dependencies=[Depends(web_auth)])
 async def api_ingest_text(request: Request, payload: TextIngestRequest):
     """Quick capture without audio. Idempotent by header or short content window."""
+    await _paid_call_budget(request, "web")
     text = payload.text
 
     async def _do() -> dict[str, Any]:
@@ -495,6 +531,7 @@ async def api_ingest(
     source: str = Form(default="web"),
 ):
     """Webapp / Telegram path: audio -> STT -> classify -> store."""
+    await _paid_call_budget(request, "web")
     audio = await _read_upload(file)
     filename, content_type = _audio_meta(file)
     if not audio:
@@ -560,7 +597,8 @@ async def api_note_delete(note_id: int):
 
 
 @app.post("/api/notes/{note_id}/reclassify", dependencies=[Depends(web_auth)])
-async def api_note_reclassify(note_id: int):
+async def api_note_reclassify(note_id: int, request: Request):
+    await _paid_call_budget(request, "web")
     try:
         note = await ingest.reclassify_note(note_id)
     except RuntimeError as e:
@@ -597,8 +635,9 @@ async def api_search(
 # ── grounded Ask ──
 
 @app.post("/api/ask", dependencies=[Depends(web_auth)])
-async def api_ask(payload: AskRequest):
+async def api_ask(payload: AskRequest, request: Request):
     """Answer from the user's notes/tasks with validated citations and actions."""
+    await _paid_call_budget(request, "web")
     try:
         return await ask.answer_web(payload.question)
     except RuntimeError as e:
@@ -772,6 +811,22 @@ async def api_task_update(task_id: int, payload: TaskUpdate):
     return response
 
 
+# Ready-made spoken prefix per device UI language (see REMINDER_LANGUAGE).
+_REMINDER_SAY_PREFIX = {
+    "en": "Reminder: ",
+    "de": "Erinnerung: ",
+    "fr": "Rappel : ",
+    "es": "Recordatorio: ",
+    "it": "Promemoria: ",
+    "pl": "Przypomnienie: ",
+    "ru": "Напоминание: ",
+    "cs": "Připomínka: ",
+    "uk": "Нагадування: ",
+    "nl": "Herinnering: ",
+    "pt": "Lembrete: ",
+}
+
+
 # ─────────────── device reminder channel (ESP32 pull) ───────────────
 # The server cannot open a connection to the ESP32 (NAT, no public listener,
 # device asleep). So the device pulls: it calls these on wake and acks what it
@@ -786,6 +841,9 @@ async def api_reminders_pending(limit: int = 20):
     aloud ("User wants a reminder to check X in 2 minutes from the memo time").
     """
     rows = await db.pending_for_device(limit=min(max(limit, 1), 50))
+    say_prefix = _REMINDER_SAY_PREFIX.get(
+        get_settings().reminder_language.lower(), _REMINDER_SAY_PREFIX["en"]
+    )
     out = []
     for r in rows:
         d = dict(r)
@@ -798,7 +856,7 @@ async def api_reminders_pending(limit: int = 20):
             "dueUtc": _iso_z(due),
             "originalTime": d.get("original_time") or "",
             # ready-made spoken/display line for the firmware
-            "say": f"Reminder: {d['title']}",
+            "say": f"{say_prefix}{d['title']}",
         })
     # For recurring reminders still pending acknowledgement, the next wake
     # should be their *next* occurrence, not the already-due current one.
@@ -1004,22 +1062,27 @@ def _ota_dir() -> Path:
     return base
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+# path -> (mtime_ns, size, sha256, md5). The manifest can omit either digest;
+# hashing a ~2 MB image on every device poll is wasted work.
+_OTA_HASH_CACHE: dict[str, tuple[int, int, str, str]] = {}
 
 
-def _file_md5(path: Path) -> str:
-    # The ESP32 HTTPUpdate client verifies the image against an MD5; the
-    # sha256 stays the authoritative value for anything else.
-    digest = hashlib.md5()
+def _ota_hashes(path: Path) -> tuple[str, str]:
+    """(sha256, md5) for a firmware image, cached by file mtime+size."""
+    stat = path.stat()
+    key = str(path)
+    cached = _OTA_HASH_CACHE.get(key)
+    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2], cached[3]
+    sha256 = hashlib.sha256()
+    md5 = hashlib.md5()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+            sha256.update(chunk)
+            md5.update(chunk)
+    result = (sha256.hexdigest(), md5.hexdigest())
+    _OTA_HASH_CACHE[key] = (stat.st_mtime_ns, stat.st_size, *result)
+    return result
 
 
 @app.get("/api/firmware/latest", dependencies=[Depends(device_auth)])
@@ -1049,12 +1112,13 @@ async def api_firmware_latest():
     blob = _ota_dir() / name
     if not blob.is_file():
         _http_error(404, "firmware file missing", "not_found")
+    file_sha256, file_md5 = _ota_hashes(blob)
     return {
         "version": version,
         "file": name,
         "size": blob.stat().st_size,
-        "sha256": str(manifest.get("sha256") or "").strip() or _file_sha256(blob),
-        "md5": str(manifest.get("md5") or "").strip() or _file_md5(blob),
+        "sha256": str(manifest.get("sha256") or "").strip() or file_sha256,
+        "md5": str(manifest.get("md5") or "").strip() or file_md5,
         "url": f"/api/firmware/download/{name}",
         "notes": str(manifest.get("notes") or ""),
     }
@@ -1107,6 +1171,34 @@ if _cors_origins:
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
         expose_headers=["Retry-After"],
     )
+
+
+@app.middleware("http")
+async def json_body_size_limit(request: Request, call_next):
+    """Reject oversized JSON bodies before they are parsed into memory.
+
+    Audio uploads are bounded separately by MAX_AUDIO_UPLOAD_BYTES; without
+    this a multi-hundred-MB JSON payload would be fully buffered and parsed.
+    """
+    if request.method in ("POST", "PUT", "PATCH"):
+        content_type = request.headers.get("content-type", "")
+        if "application/json" in content_type.lower():
+            try:
+                length = int(request.headers.get("content-length") or 0)
+            except ValueError:
+                length = 0
+            if length > get_settings().max_json_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "message": "request body exceeds the "
+                            f"{get_settings().max_json_body_bytes}-byte JSON limit",
+                            "type": "request",
+                        }
+                    },
+                )
+    return await call_next(request)
 
 
 @app.middleware("http")

@@ -25,6 +25,11 @@ _PLACEHOLDER_MARKERS = (
     "placeholder",
     "example",
 )
+# UI languages supported by the device firmware (network.cpp configuredLanguageName).
+_REMINDER_LANGUAGES = {
+    "de", "en", "fr", "es", "it", "pl", "ru", "cs", "uk", "nl", "pt",
+}
+
 _PLACEHOLDER_EXACT = {
     "password",
     "secret",
@@ -109,6 +114,16 @@ class Settings(BaseSettings):
     idempotency_ttl_seconds: int = 86_400
     login_max_attempts: int = 5
     login_window_seconds: int = 300
+    # Cap on JSON request bodies (audio uploads use max_audio_upload_bytes).
+    max_json_body_bytes: int = 1_000_000
+    # Cost guard for endpoints that call paid upstreams (STT/LLM/TTS/embed),
+    # counted per source per minute. 0 disables.
+    paid_calls_per_minute: int = 30
+    # Postgres connection pool ceiling.
+    db_pool_max_size: int = 8
+    # Language of the ready-made "say" line sent to the device; the firmware
+    # speaks it verbatim. One of the firmware UI languages.
+    reminder_language: str = "en"
     scheduler_enabled: bool = True
     # Date-only reminders ("tomorrow", "every Monday") fire at this local hour.
     default_reminder_hour: int = Field(default=9, ge=0, le=23)
@@ -128,6 +143,17 @@ class Settings(BaseSettings):
             raise ValueError("dedupe/idempotency windows must not be negative")
         if self.login_max_attempts < 1 or self.login_window_seconds < 1:
             raise ValueError("login rate-limit settings must be positive")
+        if self.max_json_body_bytes < 1024:
+            raise ValueError("MAX_JSON_BODY_BYTES must be at least 1024")
+        if self.paid_calls_per_minute < 0:
+            raise ValueError("PAID_CALLS_PER_MINUTE must not be negative")
+        if self.db_pool_max_size < 1:
+            raise ValueError("DB_POOL_MAX_SIZE must be at least 1")
+        if self.reminder_language.lower() not in _REMINDER_LANGUAGES:
+            raise ValueError(
+                "REMINDER_LANGUAGE must be one of: "
+                + ", ".join(sorted(_REMINDER_LANGUAGES))
+            )
         if self.device_unacked_after_seconds < 1:
             raise ValueError("DEVICE_UNACKED_AFTER_SECONDS must be at least 1 second")
         try:

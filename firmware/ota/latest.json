@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc60",
-    "file":  "pala_note-2.0.0-rc60.bin",
-    "sha256":  "d77c22fd37f446f37379dfd1ac19446f085b993a459aa16f9d8d2af7c7fc8561",
-    "notes":  "Continuous Ask speech, faster deep-sleep wake (Home before orphan scan), no first-sync Home flash"
+  "version": "2.0.0-rc61",
+  "file": "pala_note-2.0.0-rc61.bin",
+  "sha256": "d05fffdc30e147bb10b783407aa5d84f4d90ee589954f90c5be8e39ccdee6159",
+  "notes": "OTA sha256 verification, companion PIN, bounded worker pause + watchdog, non-destructive reminder timeout, keep-alive API session"
 }

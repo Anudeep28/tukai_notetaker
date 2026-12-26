@@ -73,4 +73,49 @@ class LoginRateLimiter:
         self._failures.clear()
 
 
+class RequestRateLimiter:
+    """Sliding-window limiter that counts every request (cost guard).
+
+    Endpoints that hit paid upstreams (STT, LLM, TTS, embeddings) get a
+    per-source request budget so a leaked token or a buggy client loop cannot
+    burn quota unboundedly. Keyed by caller IP (or "device" for the single
+    device token), single-process is enough for this app.
+    """
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def retry_after(self, key: str) -> int:
+        """Record one request; seconds until the next is allowed, else 0."""
+        s = get_settings()
+        limit = s.paid_calls_per_minute
+        if limit <= 0:
+            return 0
+        now = time.monotonic()
+        async with self._lock(key):
+            hits = self._hits.get(key)
+            if hits is None:
+                hits = deque()
+                self._hits[key] = hits
+            cutoff = now - 60
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            if len(hits) >= limit:
+                return max(1, int(math.ceil(60 - (now - hits[0]))))
+            hits.append(now)
+            return 0
+
+    def reset_all(self) -> None:
+        self._hits.clear()
+
+
 login_limiter = LoginRateLimiter()
+paid_limiter = RequestRateLimiter()
