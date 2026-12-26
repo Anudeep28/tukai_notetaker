@@ -82,9 +82,15 @@ async def mark_done(task_id: int) -> dict[str, Any] | None:
     return {"task": old, "nextTask": new}
 
 
-async def ack_device(task_id: int) -> bool:
-    """Device acknowledged a reminder. Non-recurring keeps the old behavior
-    (set device_notified_at); recurring advances to the next occurrence."""
+async def ack_device(task_id: int, *, discard: bool = False) -> bool:
+    """Device acknowledged a reminder.
+
+    `discard=True` (rc57+ firmware) removes the acknowledged non-event task:
+    non-recurring tasks are deleted outright; recurring tasks close the current
+    occurrence, create the next one and remove the old row. Events keep the
+    legacy behavior (device_notified_at, not deleted). `discard=False` keeps the
+    legacy ack for older firmware and tests.
+    """
     task = await db.get_task(task_id)
     if task is None or task["status"] != "open" or task.get("device_notified_at") is not None:
         return False
@@ -98,8 +104,19 @@ async def ack_device(task_id: int) -> bool:
             result = await db.complete_occurrence(
                 task_id, next_due=next_due, device_ack=True
             )
-            return result is not None
+            if result is None:
+                return False
+            if discard:
+                await db.delete_task(task_id)
+            return True
+    if discard and (task.get("type") or "todo") != "event":
+        return await db.delete_task(task_id)
     return await db.mark_device_notified(task_id)
+
+
+async def cleanup_overdue_acknowledged() -> int:
+    """Delete stale acknowledged non-event tasks that are already past due."""
+    return await db.delete_overdue_acknowledged_tasks()
 
 
 async def notify_telegram(task_id: int) -> bool:

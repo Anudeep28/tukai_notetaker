@@ -295,9 +295,29 @@ async def responses(request: Request):
 
     fmt = ((payload.get("text") or {}).get("format") or {})
     schema = fmt.get("schema")
-    log.info("[responses] prompt=%d chars schema=%s", len(prompt), bool(schema))
+    format_name = fmt.get("name") or ""
+    log.info("[responses] prompt=%d chars schema=%s name=%s", len(prompt), bool(schema), format_name)
 
-    if (fmt.get("name") or "") == "pala_action_response":
+    # Plain-text callers (daily/weekly briefings, memory recaps) use the
+    # Responses contract without a JSON schema. They are not notes: proxy them
+    # as a plain completion so they neither display a memory JSON blob nor
+    # create tasks/events. Legacy no-schema note captures always carry
+    # "Transcript:" in the prompt and still go through classification below.
+    is_note_capture = (
+        format_name == "pala_memory"
+        or schema is not None
+        or "Transcript:" in prompt
+        or "transcript:" in prompt
+    )
+    if format_name != "pala_action_response" and not is_note_capture:
+        try:
+            text = await ai.complete_text(payload.get("instructions") or "", prompt)
+        except Exception as e:
+            log.exception("plain completion failed")
+            _http_error(502, str(e) or "completion failed", "upstream")
+        return _responses_envelope(text)
+
+    if format_name == "pala_action_response":
         # Device Ask: the firmware sends its own instructions + input asking for
         # a pala_action_response JSON object (answer/action/taskIds/found/
         # sourceNoteIds). Server notes/tasks are added as additive context when
@@ -609,6 +629,10 @@ async def api_tasks(
 
 @app.get("/api/device/tasks", dependencies=[Depends(device_auth)])
 async def api_device_tasks(limit: int = Query(default=500, ge=1, le=1000)):
+    # Drop stale tasks the device already acknowledged and which are past due
+    # (non-event, non-recurring only). Safe here: the device polls pending and
+    # acknowledges due reminders before requesting this snapshot.
+    await tasks.cleanup_overdue_acknowledged()
     rows = await db.all_tasks(status="open", limit=limit)
     return {
         "count": len(rows),
@@ -794,11 +818,18 @@ async def api_reminders_pending(limit: int = 20):
 
 
 @app.post("/api/reminders/{task_id}/delivered", dependencies=[Depends(device_auth)])
-async def api_reminder_delivered(task_id: int):
-    """Ack that the device has displayed (and optionally spoken) a reminder."""
-    ok = await tasks.ack_device(task_id)
+async def api_reminder_delivered(task_id: int, discard: bool = False):
+    """Ack that the device has displayed (and optionally spoken) a reminder.
+
+    rc57+ firmware passes ?discard=1: the acknowledged task is deleted (or, if
+    recurring, advanced to the next occurrence). Older firmware omits it and
+    keeps the previous "mark device_notified" behavior.
+    """
+    ok = await tasks.ack_device(task_id, discard=discard)
     if not ok:
         _http_error(404, "reminder not pending", "not_found")
+    if discard:
+        await tasks.cleanup_overdue_acknowledged()
     return {"ok": True, "id": task_id}
 
 

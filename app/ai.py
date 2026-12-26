@@ -386,6 +386,42 @@ async def answer_action(instructions: str, prompt: str) -> dict[str, Any]:
     }
 
 
+async def complete_text(instructions: str, prompt: str) -> str:
+    """Plain chat completion for firmware briefings/recaps (not a note capture).
+
+    The model's answer is returned as text in a Responses envelope. Nothing is
+    classified or stored in the notes/tasks database.
+    """
+    s = get_settings()
+    if not s.deepseek_api_key:
+        raise RuntimeError("DEEPSEEK_API_KEY not configured")
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await _post_with_retry(
+            client,
+            f"{s.deepseek_base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {s.deepseek_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": s.deepseek_model,
+                "messages": [
+                    {"role": "system", "content": (instructions or "").strip()},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 1200,
+            },
+        )
+    if resp.status_code >= 300:
+        log.error("deepseek %s: %s", resp.status_code, resp.text[:400])
+        raise RuntimeError(f"DeepSeek HTTP {resp.status_code}")
+    choices = resp.json().get("choices") or []
+    if not choices:
+        raise RuntimeError("DeepSeek returned no choices")
+    return str((choices[0].get("message") or {}).get("content") or "").strip()
+
+
 # --- TTS for spoken Ask answers (ElevenLabs, 24 kHz mono s16le PCM) ---
 async def speak(text: str, response_format: str = "pcm") -> bytes:
     import struct

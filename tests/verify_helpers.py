@@ -494,12 +494,14 @@ class FakeAI:
         self.classify_calls: list[dict[str, Any]] = []
         self.embed_calls: list[str] = []
         self.answer_calls: list[dict[str, Any]] = []
+        self.complete_calls: list[dict[str, Any]] = []
 
         # Failure injection
         self.transcribe_error: BaseException | None = None
         self.classify_error: BaseException | None = None
         self.embed_error: BaseException | None = None
         self.answer_error: BaseException | None = None
+        self.complete_error: BaseException | None = None
 
         # Behaviour overrides
         self.transcribe_handler: Callable[..., Any] | None = None
@@ -507,6 +509,8 @@ class FakeAI:
         self.embed_handler: Callable[[str], Any] | None = None
         self.answer_handler: Callable[..., Any] | None = None
         self.answer_result: dict[str, Any] | None = None
+        self.complete_handler: Callable[..., Any] | None = None
+        self.complete_result: str = "Fake briefing."
 
         # Memory selection for classify(): exact transcript match wins, then
         # `memory` (fixed), then default_memory().
@@ -614,6 +618,17 @@ class FakeAI:
             "sourceNoteIds": [],
         }
 
+    async def complete(self, instructions="", prompt="", *args, **kwargs):
+        self.complete_calls.append({"instructions": instructions, "prompt": prompt})
+        if self.complete_error is not None:
+            raise self.complete_error
+        if self.complete_handler is not None:
+            result = self.complete_handler(instructions, prompt)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        return self.complete_result
+
 
 def install_fakes(monkeypatch, fake: FakeAI) -> None:
     """Install FakeAI on app.ai AND any module that from-imported its functions.
@@ -630,6 +645,7 @@ def install_fakes(monkeypatch, fake: FakeAI) -> None:
         "classify": fake.classify,
         "embed": fake.embed,
         "answer_action": fake.answer,
+        "complete_text": fake.complete,
     }
     originals = {name: getattr(ai, name, None) for name in replacements}
     for name, fn in replacements.items():

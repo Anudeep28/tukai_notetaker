@@ -679,6 +679,46 @@ async def mark_device_notified(task_id: int) -> bool:
     return row is not None
 
 
+async def delete_task(task_id: int) -> bool:
+    """Hard-delete a task row (open task, or the just-closed old occurrence)."""
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM tasks WHERE id = %s RETURNING id",
+                (task_id,),
+            )
+            row = await cur.fetchone()
+        await conn.commit()
+    return row is not None
+
+
+async def delete_overdue_acknowledged_tasks() -> int:
+    """Remove stale non-event task rows that were already handed to the device.
+
+    Only non-recurring, open, non-event tasks whose due date is in the past and
+    which the device already acknowledged are removed. Unacknowledged due
+    reminders are left pending so the device can still show them; recurring
+    tasks advance to their next occurrence instead of being deleted.
+    """
+    async with get_conn() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                DELETE FROM tasks
+                WHERE status = 'open'
+                  AND COALESCE(type, 'todo') <> 'event'
+                  AND COALESCE(recurrence, '') = ''
+                  AND due_utc IS NOT NULL
+                  AND due_utc < now()
+                  AND device_notified_at IS NOT NULL
+                RETURNING id
+                """
+            )
+            rows = await cur.fetchall()
+        await conn.commit()
+    return len(rows or [])
+
+
 async def unacked_device_reminders(min_age_seconds: int, limit: int = 20):
     """Due reminders still not acked by the device after the grace period.
 

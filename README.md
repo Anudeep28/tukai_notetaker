@@ -201,7 +201,10 @@ Secrets are read once at startup (`get_settings()` is cached and compose reads `
 
 ### Device reminder controls (snooze / dismiss)
 
-- On the REMINDER screen: **REC** (upper button) = snooze → `POST /api/reminders/{id}/snooze` (device auth) — a tap sends 10 min, holding REC (~0.6 s) sends 30 min; the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 12 s window as before.
+- On the REMINDER screen: **REC** (upper button) = snooze → `POST /api/reminders/{id}/snooze` (device auth) — a tap sends 10 min, holding REC (~0.6 s) sends 30 min; the device re-reads `nextDueUtc` and arms its wake timer for the new time; **PWR** (lower button) = dismiss (acknowledge now); no press = acknowledged after the 20 s window. PWR also interrupts the reminder audio immediately.
+- **rc58 acknowledgement (`?discard=1`):** since firmware rc58, `POST /api/reminders/{id}/delivered?discard=1` deletes a non-recurring non-event task, advances a recurring task to its next occurrence and removes the old row, and leaves events in place (only marks them device-notified). A recurring "Remind me daily at 2 PM" therefore creates the next day's task instead of being deleted. Older firmware without the flag keeps the legacy mark-device-notified behavior.
+- `GET /api/device/tasks` prunes already-acknowledged overdue non-event, non-recurring tasks (for example rows left by older firmware). Unacknowledged due reminders stay pending so the device can still deliver them.
+- Daily/weekly briefings and memory recaps call `/v1/responses` with no schema; the server proxies them as plain completions and never stores a note, task or event. Legacy no-schema note captures (`Transcript: ...`) still classify.
 
 ### Device wake scheduling (firmware rc48+)
 
