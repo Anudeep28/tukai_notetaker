@@ -119,3 +119,8 @@ class RequestRateLimiter:
 
 login_limiter = LoginRateLimiter()
 paid_limiter = RequestRateLimiter()
+
+
+def reset_paid_rate_limit() -> None:
+    """Test hook: drop all paid-call buckets between tests."""
+    paid_limiter.reset_all()

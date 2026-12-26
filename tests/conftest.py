@@ -62,6 +62,7 @@ def _reset_state():
     vh.FakeAsyncIOScheduler.reset()
     vh.truncate_all_tables()
     vh.reset_login_rate_limit()
+    vh.reset_paid_rate_limit()
     vh.reset_idempotency_cache()
     yield
     vh.clear_settings_cache()

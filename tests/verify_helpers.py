@@ -281,7 +281,8 @@ def _call_reset(predicate: Callable[[str], bool]) -> bool:
 
 def reset_login_rate_limit() -> bool:
     return _call_reset(
-        lambda low: ("login" in low or "rate" in low or "auth" in low)
+        lambda low: "paid" not in low
+        and ("login" in low or "rate" in low or "auth" in low)
         and ("limit" in low or "attempt" in low or "bucket" in low or "throttle" in low)
     )
 
@@ -289,6 +290,13 @@ def reset_login_rate_limit() -> bool:
 def reset_idempotency_cache() -> bool:
     return _call_reset(
         lambda low: "idempoten" in low or "dedupe" in low or "replay" in low
+    )
+
+
+def reset_paid_rate_limit() -> bool:
+    return _call_reset(
+        lambda low: "paid" in low
+        and ("rate" in low or "limit" in low or "bucket" in low)
     )
 
 
