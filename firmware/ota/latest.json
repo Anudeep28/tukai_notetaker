@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc56",
-    "file":  "pala_note-2.0.0-rc56.bin",
-    "sha256":  "3cd6f83d5b11df48943987ee79401404951bec385619c803adf1cb7571db9901",
-    "notes":  "Ask detail questions use server-augmented retrieval; server source/task ids accepted"
+    "version":  "2.0.0-rc57",
+    "file":  "pala_note-2.0.0-rc57.bin",
+    "sha256":  "03ddf5772d55b59fbfc9e2b2d5e07f72fe0944241f7781c46b4c471100671eaa",
+    "notes":  "Fix battery deep-sleep latch; all reminders deep-sleep; OTA throttled 6h; TTS cache deferred/cancellable"
 }
