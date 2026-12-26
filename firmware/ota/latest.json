@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc58",
-    "file":  "pala_note-2.0.0-rc58.bin",
-    "sha256":  "3e60d58d4fee5860113ba620d772f06c312a6cdc59057fff3a3492062d1e55a0",
-    "notes":  "Smooth reminder speech (full prebuffer), PWR interrupt+ack/delete tasks, briefing plain completion, prune overdue acked tasks"
+    "version":  "2.0.0-rc59",
+    "file":  "pala_note-2.0.0-rc59.bin",
+    "sha256":  "099a406adcad9de9a130a6d06712422722e7ece3d2da0dfe9170ca797afc0e65",
+    "notes":  "Async single-owner network worker for reminder/task/health/OTA/TTS housekeeping; non-blocking input loop"
 }
