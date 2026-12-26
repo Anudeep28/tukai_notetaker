@@ -770,25 +770,18 @@ def test_responses_schema_filtering_drops_unknown_keys(client, fake_ai):
     assert row["embedding"] is not None
 
 
-def test_responses_without_schema_returns_full_memory(client, fake_ai):
-    transcript = f"Device no-schema note {vh.uid()}"
-    mem = vh.make_memory(
-        title="No schema note",
-        summary="Full memory returned",
-        topics=["alpha"],
-        sneaky_extra="kept-when-no-schema",
-    )
-    fake_ai.set_memory_for(transcript, mem)
+def test_responses_without_schema_is_plain_completion(client, fake_ai):
+    """Without a declared note format (schema or pala_memory), /v1/responses is
+    a plain completion: the text comes back, nothing is classified or stored."""
+    transcript = f"Device no-schema text {vh.uid()}"
+    fake_ai.complete_result = "plain completion"
     payload = {"input": f"Transcript: {transcript}"}
     resp = client.post("/v1/responses", json=payload, headers=vh.device_headers())
     assert resp.status_code == 200, resp.text[:400]
-    parsed = vh.responses_memory(resp.json())
-    assert parsed["title"] == "No schema note"
-    assert parsed["topics"] == ["alpha"]
-    assert parsed["sneaky_extra"] == "kept-when-no-schema", (
-        "with no schema supplied, /v1/responses should return the full memory object"
-    )
-    assert _note_count() == 1
+    assert vh.responses_text(resp.json()) == "plain completion"
+    assert len(fake_ai.complete_calls) == 1
+    assert fake_ai.classify_calls == []
+    assert _note_count() == 0
 
 
 def test_responses_ask_action_path_stores_no_note_and_is_not_deduped(client, fake_ai):

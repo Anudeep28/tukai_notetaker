@@ -50,17 +50,15 @@ def test_plain_recap_completion_is_not_stored(client, fake_ai):
     assert fake_ai.classify_calls == []
 
 
-def test_legacy_transcript_without_schema_still_classifies(client, fake_ai):
-    """No-schema firmware note captures (Transcript:) keep the old behaviour."""
-    transcript = f"Legacy no-schema capture {vh.uid()}"
-    fake_ai.set_memory_for(
-        transcript,
-        vh.make_memory(title="Legacy note", summary="Should still be stored"),
-    )
+def test_transcript_text_without_schema_is_not_captured(client, fake_ai):
+    """A "Transcript:" prefix alone no longer triggers note capture — only the
+    declared format (schema or pala_memory) does. A briefing whose generated
+    text happens to contain that word stays a plain completion."""
+    transcript = f"no-schema text {vh.uid()}"
+    fake_ai.complete_result = "Briefing done."
     resp = _post(client, {"input": f"Transcript: {transcript}"})
     assert resp.status_code == 200, resp.text[:400]
-    memory = vh.responses_memory(resp.json())
-    assert memory["title"] == "Legacy note"
-    assert len(fake_ai.classify_calls) == 1
-    assert fake_ai.complete_calls == []
-    assert vh.db_scalar("SELECT count(*) FROM notes WHERE transcript = %s", (transcript,)) == 1
+    assert vh.responses_text(resp.json()) == "Briefing done."
+    assert len(fake_ai.complete_calls) == 1
+    assert fake_ai.classify_calls == []
+    assert vh.db_scalar("SELECT count(*) FROM notes WHERE transcript = %s", (transcript,)) == 0

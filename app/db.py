@@ -156,33 +156,39 @@ def fix_dsn(url: str) -> str:
 # loop instead of a stale cross-loop connection.
 _pool: AsyncConnectionPool | None = None
 _pool_loop: asyncio.AbstractEventLoop | None = None
-_pool_lock = asyncio.Lock()
+# Locks are created per event loop: a single import-time asyncio.Lock binds to
+# the first loop that acquires it and breaks every later asyncio.run() loop.
+_pool_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
 
 async def _get_pool() -> AsyncConnectionPool:
     global _pool, _pool_loop
     loop = asyncio.get_running_loop()
-    if _pool is None or _pool_loop is not loop:
-        async with _pool_lock:
-            if _pool is None or _pool_loop is not asyncio.get_running_loop():
-                s = get_settings()
-                pool = AsyncConnectionPool(
-                    conninfo=fix_dsn(s.database_url),
-                    min_size=1,
-                    max_size=s.db_pool_max_size,
-                    open=False,
-                    # Keep API timestamps (created_utc, due_utc, JSON task
-                    # timestamps) deterministically UTC regardless of the
-                    # Postgres server timezone.
-                    kwargs={
-                        "row_factory": dict_row,
-                        "autocommit": False,
-                        "options": "-c timezone=UTC",
-                    },
-                )
-                await pool.open(wait=True)
-                _pool = pool
-                _pool_loop = loop
+    if _pool is not None and _pool_loop is loop:
+        return _pool
+    lock = _pool_locks.get(loop)
+    if lock is None:
+        lock = _pool_locks[loop] = asyncio.Lock()
+    async with lock:
+        if _pool is None or _pool_loop is not loop:
+            s = get_settings()
+            pool = AsyncConnectionPool(
+                conninfo=fix_dsn(s.database_url),
+                min_size=1,
+                max_size=s.db_pool_max_size,
+                open=False,
+                # Keep API timestamps (created_utc, due_utc, JSON task
+                # timestamps) deterministically UTC regardless of the
+                # Postgres server timezone.
+                kwargs={
+                    "row_factory": dict_row,
+                    "autocommit": False,
+                    "options": "-c timezone=UTC",
+                },
+            )
+            await pool.open(wait=True)
+            _pool = pool
+            _pool_loop = loop
     return _pool
 
 
