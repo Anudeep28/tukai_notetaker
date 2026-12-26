@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc59",
-    "file":  "pala_note-2.0.0-rc59.bin",
-    "sha256":  "099a406adcad9de9a130a6d06712422722e7ece3d2da0dfe9170ca797afc0e65",
-    "notes":  "Async single-owner network worker for reminder/task/health/OTA/TTS housekeeping; non-blocking input loop"
+    "version":  "2.0.0-rc60",
+    "file":  "pala_note-2.0.0-rc60.bin",
+    "sha256":  "d77c22fd37f446f37379dfd1ac19446f085b993a459aa16f9d8d2af7c7fc8561",
+    "notes":  "Continuous Ask speech, faster deep-sleep wake (Home before orphan scan), no first-sync Home flash"
 }
