@@ -1,6 +1,6 @@
 {
-    "version":  "2.0.0-rc57",
-    "file":  "pala_note-2.0.0-rc57.bin",
-    "sha256":  "03ddf5772d55b59fbfc9e2b2d5e07f72fe0944241f7781c46b4c471100671eaa",
-    "notes":  "Fix battery deep-sleep latch; all reminders deep-sleep; OTA throttled 6h; TTS cache deferred/cancellable"
+    "version":  "2.0.0-rc58",
+    "file":  "pala_note-2.0.0-rc58.bin",
+    "sha256":  "3e60d58d4fee5860113ba620d772f06c312a6cdc59057fff3a3492062d1e55a0",
+    "notes":  "Smooth reminder speech (full prebuffer), PWR interrupt+ack/delete tasks, briefing plain completion, prune overdue acked tasks"
 }
