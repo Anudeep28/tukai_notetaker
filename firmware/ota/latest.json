@@ -1,6 +1,6 @@
 {
   "version": "2.0.0-rc63",
   "file": "pala_note-2.0.0-rc63.bin",
-  "sha256": "0d0d5de85d25501d7bb52b26f45e2dba0d34305164b5755df9e9343a363034a7",
+  "sha256": "078e1f6bfc829562682e287573df8fb82537b57d2875e023df67dcea3884c43b",
   "notes": "Home temperature (weather/SHTC3/die), header sync badge, SYNCED+QUEUED footer, persisted temp, responsive presses"
 }
