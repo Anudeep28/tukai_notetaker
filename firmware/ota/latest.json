@@ -1,6 +1,6 @@
 {
   "version": "2.0.0-rc62",
   "file": "pala_note-2.0.0-rc62.bin",
-  "sha256": "be28bddb4ab356c38fc35d9f776d3913fa64e307a7238eb8989dc7164490a8ca",
+  "sha256": "413edbb2136ed30ad50ba7af18afebebffd831953a85eb770374ec062d4f9282",
   "notes": "Home temperature display (server weather/SHTC3/die sensor) + header sync badge while the network worker is busy"
 }
