@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, ask, db, idempotency, ingest, tasks
+from . import ai, ask, db, idempotency, ingest, tasks, weather
 from .config import get_settings
 from .ratelimit import login_limiter, paid_limiter
 from .schemas import (
@@ -1034,6 +1034,11 @@ async def api_device_health_report(request: Request):
     )
     payload = {"ok": True, "id": health_id}
     payload.update(_device_time_context())
+    # Ambient temperature for the Home screen (Open-Meteo, cached). Omitted
+    # when unconfigured/unavailable — the device then uses its die sensor.
+    temp_c = await weather.current_temp_c()
+    if temp_c is not None:
+        payload["tempC"] = round(temp_c, 1)
     return payload
 
 

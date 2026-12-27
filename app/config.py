@@ -124,6 +124,12 @@ class Settings(BaseSettings):
     # Language of the ready-made "say" line sent to the device; the firmware
     # speaks it verbatim. One of the firmware UI languages.
     reminder_language: str = "en"
+    # Ambient temperature shown on the device Home screen, fetched from
+    # Open-Meteo (no API key). Unset -> the device falls back to its die
+    # temperature sensor instead.
+    weather_latitude: float | None = None
+    weather_longitude: float | None = None
+    weather_cache_seconds: int = 900
     scheduler_enabled: bool = True
     # Date-only reminders ("tomorrow", "every Monday") fire at this local hour.
     default_reminder_hour: int = Field(default=9, ge=0, le=23)

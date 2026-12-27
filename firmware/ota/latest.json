@@ -1,6 +1,6 @@
 {
-  "version": "2.0.0-rc61",
-  "file": "pala_note-2.0.0-rc61.bin",
-  "sha256": "d05fffdc30e147bb10b783407aa5d84f4d90ee589954f90c5be8e39ccdee6159",
-  "notes": "OTA sha256 verification, companion PIN, bounded worker pause + watchdog, non-destructive reminder timeout, keep-alive API session"
+  "version": "2.0.0-rc62",
+  "file": "pala_note-2.0.0-rc62.bin",
+  "sha256": "be28bddb4ab356c38fc35d9f776d3913fa64e307a7238eb8989dc7164490a8ca",
+  "notes": "Home temperature display (server weather/SHTC3/die sensor) + header sync badge while the network worker is busy"
 }
