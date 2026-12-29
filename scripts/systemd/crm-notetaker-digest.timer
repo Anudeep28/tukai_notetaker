@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync Eneru CRM due/lead digest into notetaker device reminders (every 15 min)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+AccuracySec=30s
+Unit=crm-notetaker-digest.service
+
+[Install]
+WantedBy=timers.target

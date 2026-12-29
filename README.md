@@ -51,6 +51,8 @@ Record a thought, a task, or a reminder into the device; the backend transcribes
 | `web/` | Login-gated PWA (notes workspace, reminders, record, Ask), service worker `sw.js`, manifest/icons, share target |
 | `tests/` | Pytest integration suite (`test_*.py`) plus operator scripts (`key_check.py`, `audit_auth.py`, `e2e.sh`, …) |
 | `docs/ROTATING-KEYS.md` | How to rotate keys and recreate the container |
+| `docs/crm-digest-bridge.md` | Optional Eneru-CRM → device daily digest bridge (Tier 1): design, install, limits |
+| `scripts/crm_digest_bridge.cjs`, `scripts/systemd/` | CRM bridge script + its systemd service/timer units |
 | `Dockerfile`, `docker-compose.yml` | Container image (bakes the embedding model) and compose file |
 
 ## Quick start
@@ -284,6 +286,7 @@ When upgrading an existing Sprint 1 install, Sprint 2 adds the `recurrence` colu
 - `tests/e2e.sh` — end-to-end smoke test (creates a note, searches it). Reads `DEVICE_TOKEN` / `WEB_PASSWORD` from the environment or `/opt/notetaker/.env`.
 - Backfill embeddings: `python -m app.backfill` (missing only) or `python -m app.backfill --all`.
 - Some operator scripts assume they run on the deployment host with the repo at `/opt/notetaker` — adjust paths or set `ENV_FILE`.
+- Optional CRM bridge: `scripts/crm_digest_bridge.cjs` mirrors the Eneru CRM's daily due/lead digest into one device reminder per day (Node 22 + `pg`; unit files in `scripts/systemd/`; install and limits in `docs/crm-digest-bridge.md`).
 
 ## License
 

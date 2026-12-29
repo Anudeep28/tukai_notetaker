@@ -1,0 +1,13 @@
+[Unit]
+Description=Eneru CRM daily digest -> notetaker device reminder
+Documentation=file:///opt/crm-notetaker-bridge/README.md
+After=network-online.target postgresql.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=anudeep
+Group=anudeep
+WorkingDirectory=/opt/crm-notetaker-bridge
+ExecStart=/usr/bin/node /opt/crm-notetaker-bridge/crm_digest_bridge.cjs
+TimeoutStartSec=60
